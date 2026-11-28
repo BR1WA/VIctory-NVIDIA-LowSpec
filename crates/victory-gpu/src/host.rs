@@ -249,6 +249,14 @@ struct Aside {
 // thread at a time (the lock).
 unsafe impl Send for Aside {}
 
+/// Generation counter incremented whenever [`resident`] finishes making a
+/// new heap/resource resident, and the highest generation already flushed
+/// through [`mapped`]'s copy-queue fence. Allows concurrent threads that
+/// queued behind an in-flight copy-queue wait to piggyback on it instead of
+/// serializing redundant GPU waits.
+static RESIDENT_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MAPPED_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// New memory of the card is mapped into its address space when this
 /// returns: a copy of a few bytes is sent to a queue of ours after the
 /// memory was made, which the system starts only when all mappings asked
@@ -260,8 +268,18 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
     if !wait_resident() {
         return Ok(());
     }
+    let need = RESIDENT_GEN.load(Ordering::Acquire);
+    if need != 0 && MAPPED_GEN.load(Ordering::Acquire) >= need {
+        return Ok(());
+    }
     let started = std::time::Instant::now();
     let mut aside = ASIDE.lock().unwrap_or_else(|e| e.into_inner());
+    if need != 0 && MAPPED_GEN.load(Ordering::Acquire) >= need {
+        return Ok(());
+    }
+    // Capture the generation *before* submitting the copy-queue fence so we
+    // only mark allocations that were already resident prior to ExecuteCommandLists.
+    let flush_gen = RESIDENT_GEN.load(Ordering::Acquire);
     // SAFETY: plain object creation; the objects the list names are kept.
     unsafe {
         if aside.is_none() {
@@ -314,6 +332,7 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
             WaitForSingleObject(a.event, INFINITE);
         }
     }
+    MAPPED_GEN.fetch_max(flush_gen, Ordering::Release);
     let us = started.elapsed().as_micros() as u64;
     MAPPED[0].fetch_add(1, Ordering::Relaxed);
     MAPPED[1].fetch_add(us, Ordering::Relaxed);
@@ -341,6 +360,9 @@ pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> window
     let object: ID3D12Pageable = object.cast()?;
     // SAFETY: a live heap or resource of the device's.
     let made = unsafe { device.MakeResident(&[Some(object)]) };
+    if made.is_ok() {
+        RESIDENT_GEN.fetch_add(1, Ordering::Release);
+    }
     let us = started.elapsed().as_micros() as u64;
     RESIDENT[0].fetch_add(1, Ordering::Relaxed);
     RESIDENT[1].fetch_add(us, Ordering::Relaxed);
@@ -513,6 +535,28 @@ fn bury_lag() -> u64 {
     })
 }
 
+/// Background reaper thread that releases finished D3D12 allocations off the
+/// relay landing thread (`VICTORY_ASYNC_BURY=0` restores synchronous drops).
+fn async_bury() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ASYNC_BURY").is_none_or(|v| v != "0"))
+}
+
+fn reaper_tx() -> &'static std::sync::mpsc::SyncSender<Vec<(u64, Retired)>> {
+    static TX: OnceLock<std::sync::mpsc::SyncSender<Vec<(u64, Retired)>>> = OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<(u64, Retired)>>(64);
+        let _ = std::thread::Builder::new()
+            .name("victory-reaper".into())
+            .spawn(move || {
+                while let Ok(batch) = rx.recv() {
+                    drop(batch);
+                }
+            });
+        tx
+    })
+}
+
 /// Drops what waited for submissions up to `finished` ([`bury_lag`]). The
 /// numbers come in order, but for threads that overtake each other: one of
 /// those is dropped a little later than it could be.
@@ -526,7 +570,15 @@ fn bury(finished: u64) {
         }
         retired.drain(..n).collect()
     };
-    drop(done);
+    if async_bury() {
+        if let Err(std::sync::mpsc::TrySendError::Full(batch))
+        | Err(std::sync::mpsc::TrySendError::Disconnected(batch)) = reaper_tx().try_send(done)
+        {
+            drop(batch);
+        }
+    } else {
+        drop(done);
+    }
 }
 
 /// Objects [`retire`] dropped at once (no submission was running) and
@@ -8632,23 +8684,35 @@ impl Batch {
             v
         };
         FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
-        let ahead = spans.len() > 1;
-        if ahead {
-            let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
-            crate::watch::ask_ahead(&ranges);
-        }
-        FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
-        crate::shadow::wide_each(spans.len() + due.len(), move |i| {
-            // The textures first: they are the longer pieces.
-            let Some(i) = i.checked_sub(due.len()) else {
-                due[i].refresh();
-                return;
-            };
-            let (shadow, from, to) = &spans[i];
-            Self::update(shadow, *from, *to);
-        });
-        if ahead {
-            crate::watch::ask_ahead_done();
+        let work_len = spans.len() + due.len();
+        if work_len > 0 {
+            let ahead = spans.len() > 1;
+            if ahead {
+                let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
+                crate::watch::ask_ahead(&ranges);
+            }
+            FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
+            if work_len <= 2 {
+                for tex in &due {
+                    tex.refresh();
+                }
+                for (shadow, from, to) in &spans {
+                    Self::update(shadow, *from, *to);
+                }
+            } else {
+                crate::shadow::wide_each(work_len, move |i| {
+                    // The textures first: they are the longer pieces.
+                    let Some(i) = i.checked_sub(due.len()) else {
+                        due[i].refresh();
+                        return;
+                    };
+                    let (shadow, from, to) = &spans[i];
+                    Self::update(shadow, *from, *to);
+                });
+            }
+            if ahead {
+                crate::watch::ask_ahead_done();
+            }
         }
         // The time counted is the time it took, not the threads' sum.
         let took = started.elapsed().as_micros() as u64;

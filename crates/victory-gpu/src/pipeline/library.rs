@@ -207,12 +207,27 @@ enum Blob {
 
 impl Blob {
     /// The library file in `dir`: a library a save left beside it
-    /// ([`NEXT_FILE`]) takes its place first.
+    /// ([`NEXT_FILE`]) takes its place first. If the shader translator
+    /// fingerprint changed since the library was saved, discard the stale
+    /// blob so `StorePipeline` never silently fails on colliding names.
     fn of(dir: &std::path::Path) -> Blob {
         let path = dir.join(LIBRARY_FILE);
         let next = dir.join(NEXT_FILE);
         if next.exists() && std::fs::rename(&next, &path).is_err() {
             tracing::warn!("the host pipeline library saved last could not take the old one's place");
+        }
+        let fp_path = dir.join(FINGERPRINT_FILE);
+        let current_fp = super::known::fingerprint();
+        if path.exists() && fp_path.exists() {
+            let stored_fp = std::fs::read_to_string(&fp_path).unwrap_or_default();
+            if stored_fp.trim() != current_fp {
+                tracing::info!(
+                    stored = stored_fp.trim(),
+                    current = current_fp,
+                    "host pipeline library fingerprint mismatch; starting a fresh library"
+                );
+                return Blob::None;
+            }
         }
         if mapped()
             && let Some(file) = Mapped::open(&path)
@@ -483,6 +498,9 @@ fn one_call() -> Option<MutexGuard<'static, ()>> {
 }
 
 const LIBRARY_FILE: &str = "host-pipelines.bin";
+/// Shader translator fingerprint for [`LIBRARY_FILE`]; prevents stale libraries
+/// from causing `StorePipeline` collisions and `bytes=0` saves across updates.
+const FINGERPRINT_FILE: &str = "host-pipelines.fingerprint";
 /// A saved library that could not replace [`LIBRARY_FILE`] while this run
 /// had it mapped (a system that refuses to replace a mapped file): the next
 /// start renames it over the library first ([`Blob::of`]).
@@ -667,7 +685,12 @@ pub(crate) fn save(now: bool) {
     // Through `used`: a process that asked for none yet (`victory shaders`)
     // must not write the earlier runs' list over with nothing.
     let used: Vec<String> = used().iter().flatten().cloned().collect();
-    let library_written = if bytes > 0 { replace_library(dir, &tmp) } else { Ok(()) };
+    let library_written = if bytes > 0 {
+        replace_library(dir, &tmp)
+            .and_then(|()| write_atomically(&dir.join(FINGERPRINT_FILE), super::known::fingerprint().as_bytes()))
+    } else {
+        Ok(())
+    };
     if bytes > 0 && library_written.is_ok() {
         // In place unless the system refused and the new one waits beside it.
         let in_place = !dir.join(NEXT_FILE).exists();

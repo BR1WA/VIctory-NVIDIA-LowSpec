@@ -413,7 +413,17 @@ fn slow_limit() -> usize {
         if std::env::var_os("VICTORY_PIPELINE_SLOW").is_some_and(|v| v == "0") {
             usize::MAX
         } else {
-            (worker_count(None, std::thread::available_parallelism().map_or(2, |n| n.get())) / 4).max(1)
+            let workers = worker_count_for(
+                std::env::var("VICTORY_PIPELINE_WORKERS")
+                    .ok()
+                    .and_then(|v| v.trim().parse().ok()),
+                std::thread::available_parallelism().map_or(2, |n| n.get()),
+                crate::residency::limited_host_ram(),
+            );
+            // Leave at least 2 workers free for fast/requested pipelines while
+            // letting 3/4 of the pool drain `slow` pipelines instead of stalling
+            // hundreds of pipelines behind only 2 threads.
+            (workers * 3 / 4).max(2)
         }
     })
 }
@@ -529,6 +539,7 @@ fn next(screens_only: bool) -> Arc<Pending> {
 /// How many workers make pipelines: `asked` (`VICTORY_PIPELINE_WORKERS`, 1 to
 /// 64), else two thirds of the logical processors, 2 to 16. They run below the
 /// title's own threads, and a cold cache queues hundreds at once.
+#[cfg(test)]
 fn worker_count(asked: Option<usize>, processors: usize) -> usize {
     worker_count_for(asked, processors, false)
 }
@@ -560,10 +571,11 @@ fn workers() -> bool {
             let spawned = std::thread::Builder::new()
                 .name(format!("victory-pipelines-{i}"))
                 .spawn(move || {
-                    // Below the title's own threads (loading, recording),
-                    // and the streaming one, which is below normal itself
-                    // (`VICTORY_PIPELINE_LOWEST=0`: level with it, as before).
-                    let lowest = !screens_only && std::env::var_os("VICTORY_PIPELINE_LOWEST").is_none_or(|v| v != "0");
+                    // Run at BELOW_NORMAL by default so pipeline workers stay
+                    // below the title's normal-priority threads without being
+                    // starved to near-zero CPU during loading/prologue
+                    // (`VICTORY_PIPELINE_LOWEST=1` restores THREAD_PRIORITY_LOWEST).
+                    let lowest = !screens_only && std::env::var_os("VICTORY_PIPELINE_LOWEST").is_some_and(|v| v == "1");
                     // SAFETY: a plain call on our own thread.
                     unsafe {
                         use windows::Win32::System::Threading::*;

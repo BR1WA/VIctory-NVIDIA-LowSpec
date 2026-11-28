@@ -374,14 +374,22 @@ fn fresh_list() -> Option<crate::host::HostList> {
 /// what they held is let go, as before, and the host lists are reset and
 /// kept for [`fresh_list`].
 #[cfg(windows)]
-pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
+pub(crate) fn recycle(
+    lists: Vec<Detached>,
+    ran: &[usize],
+    mut release: Option<&mut crate::host::release::Batch>,
+) {
     if !pools() {
         return;
     }
     for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
-        drop(_uploads);
+        if let Some(release) = release.as_deref_mut() {
+            release.push(_uploads);
+        } else {
+            drop(_uploads);
+        }
         if !ran.contains(&i) {
             continue;
         }
@@ -392,7 +400,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         }
         // As the title's reset does: what the list kept for its commands
         // goes, its allocators stay.
-        host.reset();
+        host.reset_recycled(release.as_deref_mut());
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
@@ -409,7 +417,13 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
                 idle.1 -= gone.iter().map(|i| i.1).sum::<u64>();
                 TRIMMED_LISTS.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
                 drop(idle);
-                drop(gone);
+                if let Some(release) = release.as_deref_mut()
+                    && !gone.is_empty()
+                {
+                    release.push(gone);
+                } else {
+                    drop(gone);
+                }
             }
         }
     }

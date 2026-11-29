@@ -111,7 +111,7 @@ pub(crate) struct Heap {
     /// descriptor order when a draw first uses them (decision 0007, step
     /// 3); slots written before wait in `pending`.
     #[cfg(windows)]
-    host: std::sync::OnceLock<Option<host::HostHeap>>,
+    host: std::sync::OnceLock<Option<std::sync::Arc<host::HostHeap>>>,
     #[cfg(windows)]
     pending: std::sync::Mutex<Vec<u32>>,
     /// Changed pages of a placed shader-visible heap. Some titles copy
@@ -137,7 +137,7 @@ impl Heap {
     #[cfg(windows)]
     pub(crate) fn host(&self) -> Option<&host::HostHeap> {
         if let Some(h) = self.host.get() {
-            return h.as_ref();
+            return h.as_deref();
         }
         if self.desc.flags & SHADER_VISIBLE == 0 || !matches!(self.desc.kind, VIEWS_KIND | SAMPLERS)
         {
@@ -149,13 +149,16 @@ impl Heap {
         self.host
             .get_or_init(|| {
                 let step = u64::from(increment(self.desc.kind)?);
-                let h = host::HostHeap::new(self.samplers(), self.desc.count)?;
+                let h = std::sync::Arc::new(host::HostHeap::new(self.samplers(), self.desc.count)?);
+                if !self.samplers() {
+                    host::register_pinned(&h);
+                }
                 for i in pending.drain(..) {
                     h.mirror(i, self.start + u64::from(i) * step, false);
                 }
                 Some(h)
             })
-            .as_ref()
+            .as_deref()
     }
 
     /// The handle of descriptor `index` of this heap.
@@ -869,7 +872,7 @@ pub(crate) fn with_view_heap<T>(f: impl FnOnce(&host::HostHeap) -> T) -> Option<
         // SAFETY: registered heaps are live (removed when dropped).
         .map(|&(_, _, at)| unsafe { &*(at as *const Heap) })
         .filter(|heap| !heap.samplers())
-        .filter_map(|heap| heap.host.get()?.as_ref())
+        .filter_map(|heap| heap.host.get()?.as_deref())
         .max_by_key(|host| host.count())?;
     Some(f(host))
 }

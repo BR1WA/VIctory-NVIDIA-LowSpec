@@ -248,6 +248,54 @@ impl DynamicBits {
 }
 
 static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static PINNED_HEAPS: Mutex<Vec<std::sync::Weak<HostHeap>>> = Mutex::new(Vec::new());
+
+pub(crate) fn register_pinned(heap: &std::sync::Arc<HostHeap>) {
+    let mut heaps = PINNED_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+    heaps.retain(|w| w.strong_count() > 0);
+    heaps.push(std::sync::Arc::downgrade(heap));
+}
+
+pub(crate) fn rebind_resource(old: &ID3D12Resource) {
+    let old_raw = windows::core::Interface::as_raw(old) as usize;
+    let heaps: Vec<std::sync::Arc<HostHeap>> = {
+        let mut list = PINNED_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut live = Vec::with_capacity(list.len());
+        list.retain(|w| match w.upgrade() {
+            Some(h) => {
+                live.push(h);
+                true
+            }
+            None => false,
+        });
+        live
+    };
+    for heap in heaps {
+        if heap.sampler {
+            continue;
+        }
+        for index in 0..heap.count {
+            if heap.kept_in_raw(index) != Some(old_raw) {
+                continue;
+            }
+            let _held = heap.made.lock(index);
+            if heap.kept_in_raw(index) != Some(old_raw) {
+                continue;
+            }
+            let Some(shown) = heap.made.get(index) else {
+                continue;
+            };
+            if shown == 0 {
+                continue;
+            }
+            if let Some(view) = view_at(shown as u32, (shown >> 32) as u32) {
+                heap.quick_is(index, 0);
+                heap.make_at(index, &view);
+                heap.quick_is(index, shown);
+            }
+        }
+    }
+}
 
 pub(crate) struct HostHeap {
     /// Identity of this host heap instance, checked by [`release`] so a stale
@@ -3905,31 +3953,41 @@ impl HostHeap {
             }
             let twins = self.twins.get(index as usize).is_some();
             use std::collections::hash_map::Entry;
-            let at = 2 * views.made.len() as u32;
+            let ro_epoch = crate::shadow::ro_epoch();
             let start = views.start;
             let step = views.step;
             let slot = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + i as usize * step };
+            let next_at = 2 * views.made.len() as u32;
+            let make_entry = |at: u32| -> Option<ListView> {
+                let view = super::view_at(words[1], words[2])?;
+                // (A constant buffer's bytes are copied for each draw.)
+                if matches!(view, View::Constant(..)) {
+                    return None;
+                }
+                let twin = twinned(&view);
+                let kept = make_twinned(&view, slot(at), Some(slot(at + 1)))?;
+                let stride_word = view_stride_word(&view);
+                let listed = Listed {
+                    kind: crate::draw::view_kind(&view),
+                    texture: is_texture_view(&view),
+                    ready: (0, 0, false),
+                    tabled: None,
+                };
+                Some(ListView { view, at, ro_epoch, twin, stride_word, kept, listed })
+            };
             let made = match views.made.entry(words) {
-                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Occupied(mut entry) => {
+                    if entry.get().ro_epoch != ro_epoch {
+                        let at = entry.get().at;
+                        *entry.get_mut() = make_entry(at)?;
+                    }
+                    entry.into_mut()
+                }
                 Entry::Vacant(entry) => {
-                    if at >= ListViews::SLOTS {
+                    if next_at >= ListViews::SLOTS {
                         return None;
                     }
-                    let view = super::view_at(words[1], words[2])?;
-                    // (A constant buffer's bytes are copied for each draw.)
-                    if matches!(view, View::Constant(..)) {
-                        return None;
-                    }
-                    let twin = twinned(&view);
-                    let kept = make_twinned(&view, slot(at), Some(slot(at + 1)))?;
-                    let stride_word = view_stride_word(&view);
-                    let listed = Listed {
-                        kind: crate::draw::view_kind(&view),
-                        texture: is_texture_view(&view),
-                        ready: (0, 0, false),
-                        tabled: None,
-                    };
-                    entry.insert(ListView { view, at, twin, stride_word, kept, listed })
+                    entry.insert(make_entry(next_at)?)
                 }
             };
             self.write_stride(index, made.stride_word);
@@ -4050,6 +4108,29 @@ impl HostHeap {
         let at = (index - self.count) as usize;
         let block = self.dynamic_kept[at / KEEP_BLOCK].lock().unwrap_or_else(|e| e.into_inner());
         block[at % KEEP_BLOCK].clone()
+    }
+
+    fn kept_in_raw(&self, index: u32) -> Option<usize> {
+        if self
+            .slot_state
+            .get(index as usize)
+            .is_some_and(|s| (s.load(std::sync::atomic::Ordering::Relaxed) & SLOT_HAS_KEPT) == 0)
+        {
+            return None;
+        }
+        if let Some(slot) = self.kept.get(index as usize) {
+            return slot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map(|r| windows::core::Interface::as_raw(r) as usize);
+        }
+        None
+    }
+
+    pub(crate) fn kept_differs(&self, index: u32, buffer: &ID3D12Resource) -> bool {
+        self.kept_in_raw(index)
+            .is_some_and(|raw| raw != windows::core::Interface::as_raw(buffer) as usize)
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view of `len` bytes
@@ -5029,10 +5110,11 @@ fn buffer_srv(
         desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     }
     let host = host()?;
+    let read_buf = shadow.read_buffer();
     // SAFETY: a live buffer and a slot of our heap.
     unsafe {
         host.device
-            .CreateShaderResourceView(&shadow.buffer, Some(&desc), at)
+            .CreateShaderResourceView(&read_buf, Some(&desc), at)
     };
     if let Some(twin) = twin {
         let window = twin_window(desc.Format, first, count, stride, raw, width);
@@ -5047,8 +5129,8 @@ fn buffer_srv(
             // SAFETY: a live buffer and a slot of our heap.
             let start = unsafe {
                 host.device
-                    .CreateShaderResourceView(&shadow.buffer, Some(&desc), twin);
-                shadow.buffer.GetGPUVirtualAddress() + first * 4
+                    .CreateShaderResourceView(&read_buf, Some(&desc), twin);
+                read_buf.GetGPUVirtualAddress() + first * 4
             };
             if by > 0 && !(staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) && move_raw(twin, start, count.saturating_mul(4), by)) {
                 TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -5058,7 +5140,7 @@ fn buffer_srv(
             null_buffer_view(twin);
         }
     }
-    Some(Some(shadow.buffer.clone()))
+    Some(Some(read_buf))
 }
 
 /// An unordered access view of title buffer memory at `address` (`len`
@@ -5074,6 +5156,7 @@ fn buffer_uav(
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
 ) -> Option<Kept> {
     let mut shadow = crate::shadow::find(address, len)?;
+    shadow.mark_written();
     let unit = {
         // SAFETY: a buffer view's union member.
         let b = unsafe { desc.Anonymous.Buffer };
@@ -5094,6 +5177,7 @@ fn buffer_uav(
     if !std::sync::Arc::ptr_eq(&home, &shadow) {
         // Its own bytes: it begins where they do.
         (shadow, address) = (home, start);
+        shadow.mark_written();
         own.FirstElement = 0;
     }
     // SAFETY: a live buffer.
@@ -5349,7 +5433,7 @@ fn make_twinned(
     match view {
         &View::Constant(address, size) => {
             let shadow = crate::shadow::find(address, u64::from(size))?;
-            let gpu = shadow.gpu(address);
+            let gpu = shadow.read_gpu(address);
             if gpu % 256 != 0 {
                 once!(
                     address = format_args!("{address:#x}"),
@@ -5368,7 +5452,7 @@ fn make_twinned(
                     device.CreateConstantBufferView(Some(&desc), twin);
                 }
             }
-            Some(Some(shadow.buffer.clone()))
+            Some(Some(shadow.read_buffer()))
         }
         View::Shader(resource, desc) => {
             let resource = *resource as crate::object::This;
@@ -7772,6 +7856,7 @@ struct ListView {
     view: View,
     /// Its descriptor's slot in [`ListViews`]; its raw twin's is the next.
     at: u32,
+    ro_epoch: u64,
     twin: bool,
     stride_word: u32,
     kept: Kept,

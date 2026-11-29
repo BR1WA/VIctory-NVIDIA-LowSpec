@@ -68,10 +68,33 @@ Checked `Dipuuu111/VIctory-NVIDIA-Lite` (`14dc9b0`), `trustno1-coder/VIctory-NVI
 
 ---
 
+---
+
+## Entry 4 — Priority 1 Completed: Hardware Placement Matrix & `CardRo` Lazy Read-Only VRAM Promotion (2026-11-29)
+
+- **Hardware Calibration Matrix on RTX 3070 Laptop GPU (`scripts/bench/rtx_placement_probe.cpp`, `8018 MiB VRAM`)**:
+  - **1–2 MiB**: Fits RTX 3070's 4 MiB L2 cache if rewritten every pass (`1 MiB Reuse=64`: L0 `0.424 ms` vs `L1_100%` `0.441 ms` = `0.96x`), whereas immutable / sparse-dirty (`L1_0%` `0.007–0.011 ms`) wins **14x–38.6x**.
+  - **4 MiB L2 cliff**: At `Reuse=4` (`L0 1.595 ms` vs `L1_0% 0.025 ms` = **64.92x**, `L1_100% 0.662 ms` = **2.41x**); at `Reuse=64` (**74.92x**).
+  - **8–32 MiB (`Stride=1` & `Stride=64`)**: `16 MiB Reuse=4 Stride=64`: L0 `30.380 ms` vs `L1_0% 0.287 ms` (**105.96x**) / `L1_100% 2.793 ms` (**10.88x**); `32 MiB Reuse=16 Stride=64`: L0 `710.261 ms` vs `L1_0% 7.712 ms` (**92.10x**).
+  - Crucial insight: placing writable `1..16 MiB` buffers into eager `Card` would allocate `before` hash twins + run 200+ compare/hash dispatches + trigger relay fetches (`34 ms`), whereas promoting reused **read-only** buffers into a read-only `DEFAULT` VRAM replica (`CardRo`) achieves VRAM speedups while adding zero `before` twins, zero compare dispatches, and zero relay fetches.
+- **Implementation (`shadow.rs`, `host.rs`, `descriptor.rs`, `descriptor/host.rs`, `draw.rs`)**:
+  - Added `CardRo` (`RoState`, `ro_buffer` with `D3D12_RESOURCE_FLAG_NONE`, `RO_EPOCH`, `RO_BYTES`, `RO_LIVE` (`Weak<Shadow>`), `RO_DIRTY`, `RO_DIRTY_FLAG`), preserving `let_go_idle` `Arc::strong_count == 1` invariant and `read_buffer_references()`.
+  - Hardware-calibrated promotion thresholds in `Shadow::note_read()`: `>= 4 MiB` at 4 reads; `1..4 MiB` watched at 8 reads with auto-demote+poison if 3+ half-buffer rewrites occur (`ro_full_updates >= 3`). Bounded by `14%` VRAM budget (`256..1024 MiB`, overridable via `VICTORY_CARD_RO_MB`) and `<82%` total VRAM used, with pressure eviction under `85% -> 82%` in `host::sweep()`.
+  - Partial CPU update propagation via `update_free` -> `note_ro_updated` -> `Host::card_before` (`take_ro_dirty`) `CopyBufferRegion` + `COPY_DEST -> COMMON` transition.
+  - Coherent GPU-write demotion & poison (`mark_written` / `buffer_uav` / `gpu_writes` / `writing`) triggering `descriptor::host::rebind_resource` across pinned `Arc<HostHeap>` title slots and `ro_epoch`/`ro_version` invalidation across `ListViews`, `fresh_tables`, and `root_srv_slots`.
+  - Direct GPU VA consumers (`root_view`, `IASetVertexBuffers`, `IASetIndexBuffer`, `indirect` args/counter) retain `list.keep(&ro_buf)` so retired `ro.buffer` instances cannot drop before GPU execution.
+- **Verification on RTX 3070 (`10de:249d`, `VICTORY_TEST_HIGH_PERFORMANCE=1`)**:
+  - `shadow::card_ro_tests`: **3 passed, 0 failed** (`card_ro_promotes_syncs_and_updates_dirty_ranges`, `card_ro_gpu_write_demotes_poisons_and_rebinds_heap`, `card_ro_high_churn_under_4mb_auto_demotes`).
+  - `shadow::card_ro_tests::bench_card_ro_rtx3070_read_throughput` (`8 MiB x16` non-DCE strided compute gather on `10de:249d`): **L0 = `129.73 ms`, CardRo = `1.62 ms` (`80.11x` speedup)**, byte-exact checksum verified.
+  - `host::upcheck::tests::a_result_caught_in_between_is_put_right` (`VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 VICTORY_FETCH_CHECK=1 VICTORY_CARD_BUFFERS_MIN_MB=1 VICTORY_CARD_NAME=NVIDIA`): **PASSED** (`0/12 wrong`, `0/12 undone`, `[24, 12, 12]`).
+  - `descriptor::host`: **53 passed, 0 failed** (1 ignored bench); `cargo check --features diagnostics`: clean.
+
+---
+
 ## Dynamic Prioritized Backlog
 1. **[Done]** Priority 5: Off-critical-path dead snapshot release (`6853 us -> 5 us` synthetic wake path).
 2. **[Done]** Sibling `relay_pc_writes` O(1) index (`1ce4f08d`).
 3. **[Done]** Priority 6: `TextureQueue` 285x speedup + `CopiedState` 56.8x speedup + alias-aware `Batch::title_written_at`.
-4. **[In Progress — Step 5]** Priority 1: Selective VRAM placement for hot reused read-only / immutable buffer versions + expanded RTX 3070 placement benchmarks (plus `BIG_BUFFERS` / lookup audit).
-5. **[Step 6]** Priority 2: Narrowing over-wide `s.left(a)` ranges at verified producers + offset-slab snapshot preimages (`before` slabs) + `efe9013e` / `2419fb13` upload/watch audit.
+4. **[Done]** Priority 1: `CardRo` lazy read-only VRAM promotion (`80.11x` on 8 MiB RTX 3070 compute reads, coherent write demotion + heap rebind).
+5. **[In Progress — Step 6]** Priority 2: Narrowing over-wide `s.left(a)` ranges at verified producers + offset-slab snapshot preimages (`before` slabs) + `efe9013e` / `2419fb13` upload/watch audit.
 6. **[Step 7]** Priorities 3 & 4 + Priority 7 + Upstream ports (`VICTORY_AMBIENT_LEAN`, indirect bounds, `card_steps` / bounded relay ring) + Timeline/Replay + Locked release & diag builds.

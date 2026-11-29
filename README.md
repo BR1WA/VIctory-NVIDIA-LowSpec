@@ -20,6 +20,24 @@ Upstream builds are primarily tuned for desktop workstations with 32–64 GB of 
 
 ---
 
+## Current Status: Improvements, Trade-Offs & What's Left
+
+### What Improved
+- **Significantly longer continuous stability on 16 GB RAM / 8 GB VRAM laptops:** Proactive WDDM shared-memory and physical-RAM guards allow sessions to clear heavy multi-scene transitions that previously caused immediate `0x887A0005` / `0x887A0007` device removals (longest verified runs now exceed 11+ minutes across multiple heavy scene transitions, with shared GPU memory visibly recovering from ~5.8 GB back down to ~4.96 GB during pressure spikes).
+- **Better crash diagnostics out of the box:** Every GPU failure now logs exact local VRAM, WDDM shared VRAM, physical RAM, OS commit, and optional lightweight DRED breadcrumbs even in release builds.
+- **Plug-and-play input:** Mouse + keyboard and controller auto-switching works out of the box without manual toggle scripts.
+
+### Current Trade-Offs & Known Downgrades
+- **Frametime jitter & ~1–2 FPS dip during heavy scene transitions:** When WDDM shared GPU memory crosses the 78–86% threshold on 16 GB hosts, the faster 250 ms sweeps, `K32EmptyWorkingSet` trims, and aggressive idle texture/window eviction prioritize crash survival over raw throughput. That extra CPU sweep work and occasional re-uploading of evicted resources causes noticeable frametime jitter and a ~1–2 FPS drop in heavy scenes compared to unthrottled runs.
+- **Late-session WDDM shared-memory ceiling (`0x8007000E`):** Because Windows caps `NON_LOCAL` shared GPU memory at ~50% of physical RAM (~7.19 GB on 16 GB hosts) regardless of pagefile size, extended multi-zone sessions can still eventually saturate shared GPU memory and fail with `a host command list did not close (0x8007000E)`.
+
+### What's Left (Roadmap)
+- **Lower baseline WDDM `NON_LOCAL` footprint:** Reduce steady-state shared GPU memory usage (especially `L0` shared shadow windows and command-allocator working memory) so 16 GB hosts stay comfortably under the 78% throttle threshold without triggering constant sweeps.
+- **Smooth frametime pacing:** Amortize sweep work and tighten `K32EmptyWorkingSet` cooldowns/thresholds to eliminate transition stutters and recover the 1–2 FPS overhead.
+- **Higher raw native 1080p FPS:** Continue optimizing CPU hot paths on the submitting thread (`refreshes`, `card copies`, `write watch`) to push steady native 1080p gameplay on 8 GB RTX laptops from ~10–12 FPS toward 20–25+ FPS without upscaling or frame generation.
+
+---
+
 ## Progress & Optimizations Implemented
 
 ### 1. VRAM & Texture Streaming (8 GB GPU Fixes)
@@ -53,24 +71,6 @@ Upstream builds are primarily tuned for desktop workstations with 32–64 GB of 
 - **Seamless Mouse & Keyboard + Controller Controls (`gameinput.rs`, `F1` menu):** Enabled MnK by default with automatic switching between keyboard/mouse and controller (`F1` frees the mouse and opens settings).
 - **Release-Build Crash Telemetry (`host.rs`):** Allowed `VICTORY_D3D12_DRED=light` and `=faults` in release builds and added a full `host GPU failure memory snapshot` (free physical RAM, OS commit, local VRAM, WDDM shared VRAM, shadow spans, staging, preludes, allocator trims) on any GPU failure.
 - **Release Profile (`Cargo.toml`):** Enabled `lto = "thin"` for release builds.
-
----
-
-## Current Status: Improvements, Trade-Offs & What's Left
-
-### What Improved
-- **Significantly longer continuous stability on 16 GB RAM / 8 GB VRAM laptops:** Proactive WDDM shared-memory and physical-RAM guards allow sessions to clear heavy multi-scene transitions that previously caused immediate `0x887A0005` / `0x887A0007` device removals (longest verified runs now exceed 11+ minutes across multiple heavy scene transitions, with shared GPU memory visibly recovering from ~5.8 GB back down to ~4.96 GB during pressure spikes).
-- **Better crash diagnostics out of the box:** Every GPU failure now logs exact local VRAM, WDDM shared VRAM, physical RAM, OS commit, and optional lightweight DRED breadcrumbs even in release builds.
-- **Plug-and-play input:** Mouse + keyboard and controller auto-switching works out of the box without manual toggle scripts.
-
-### Current Trade-Offs & Known Downgrades
-- **Frametime jitter & ~1–2 FPS dip during heavy scene transitions:** When WDDM shared GPU memory crosses the 78–86% threshold on 16 GB hosts, the faster 250 ms sweeps, `K32EmptyWorkingSet` trims, and aggressive idle texture/window eviction prioritize crash survival over raw throughput. That extra CPU sweep work and occasional re-uploading of evicted resources causes noticeable frametime jitter and a ~1–2 FPS drop in heavy scenes compared to unthrottled runs.
-- **Late-session WDDM shared-memory ceiling (`0x8007000E`):** Because Windows caps `NON_LOCAL` shared GPU memory at ~50% of physical RAM (~7.19 GB on 16 GB hosts) regardless of pagefile size, extended multi-zone sessions can still eventually saturate shared GPU memory and fail with `a host command list did not close (0x8007000E)`.
-
-### What's Left (Roadmap)
-- **Lower baseline WDDM `NON_LOCAL` footprint:** Reduce steady-state shared GPU memory usage (especially `L0` shared shadow windows and command-allocator working memory) so 16 GB hosts stay comfortably under the 78% throttle threshold without triggering constant sweeps.
-- **Smooth frametime pacing:** Amortize sweep work and tighten `K32EmptyWorkingSet` cooldowns/thresholds to eliminate transition stutters and recover the 1–2 FPS overhead.
-- **Higher raw native 1080p FPS:** Continue optimizing CPU hot paths on the submitting thread (`refreshes`, `card copies`, `write watch`) to push steady native 1080p gameplay on 8 GB RTX laptops from ~10–12 FPS toward 20–25+ FPS without upscaling or frame generation.
 
 ---
 

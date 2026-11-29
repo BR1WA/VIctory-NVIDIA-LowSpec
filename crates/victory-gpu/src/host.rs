@@ -2860,6 +2860,12 @@ struct Deferred {
 }
 
 impl Deferred {
+    /// Destinations written to title memory when this list lands.
+    fn readback_ranges(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.backs.iter().map(|&(_, at, [row, rows, pitch])| (at, at + rows.saturating_sub(1) * pitch + row))
+            .chain(self.texture_backs.iter().map(crate::texback::Back::range))
+    }
+
     /// Holds `buffer` (`size` bytes of upload memory) until the list is
     /// reset.
     fn hold_upload(&mut self, buffer: ID3D12Resource, size: u64) {
@@ -3118,7 +3124,49 @@ fn flagged_pieces(flags: &[(usize, u32, bool)]) -> Vec<(usize, u32)> {
 
 #[cfg(test)]
 mod relay_tests {
-    use super::{flagged_pieces, landable};
+    use super::{Line, Sent, WHY_READ, blocked_by, flagged_pieces, landable};
+
+    #[test]
+    fn cpu_upload_fills_wait_for_readbacks_and_deferred_values_to_land() {
+        let Some(host) = super::host() else { return };
+        let producer = host.new_list().expect("producer");
+        const READBACK: usize = 0x20_0000;
+        const VALUE: usize = 0x40_0000;
+        const END: usize = READBACK + 256 + 16;
+        const FILL_BYTES: usize = 0x2_0000;
+        producer.defer_read_back(host.read_back_buffer(512).expect("readback buffer"), READBACK as *mut u8, [16, 2, 256]);
+        let readback_ranges: Vec<_> = producer.deferred().readback_ranges().collect();
+        assert_eq!(readback_ranges, [(READBACK, END)]);
+
+        let mut line = Line::new();
+        line.add_flight(Sent { number: 1, card: None, back: Vec::new(), own: None, readback_ranges, writes: Vec::new() }, 1, Vec::new(), Vec::new());
+        line.add_flight(Sent {
+            number: 2, card: None, back: Vec::new(), own: None, readback_ranges: Vec::new(),
+            writes: vec![(VALUE, crate::queue::Written::Value(42), 4)],
+        }, 2, Vec::new(), Vec::new());
+        let blocked = |line: &Line, src| {
+            let consumer = host.new_list().expect("consumer");
+            // These lists exercise CPU-side dependency checks only. Neither
+            // the producer nor these consumers is submitted.
+            consumer.defer_fill(0x1000 as *mut u8, src as *const u8, FILL_BYTES);
+            blocked_by(&line.written, &[&consumer], false)
+        };
+        assert_eq!(blocked(&line, END - 1), Some(WHY_READ));
+        assert_eq!(blocked(&line, END), None);
+        assert_eq!(blocked(&line, VALUE + 3), Some(WHY_READ));
+        assert_eq!(blocked(&line, VALUE + 4), None);
+
+        // The first flight has been taken by the relay, but its CPU bytes
+        // remain pending until it has actually landed.
+        drop(line.line.drain(..1));
+        assert_eq!(blocked(&line, READBACK), Some(WHY_READ));
+        line.rebuild_written();
+        assert_eq!(blocked(&line, READBACK), None);
+        assert_eq!(blocked(&line, VALUE), Some(WHY_READ));
+        line.line.clear();
+        line.rebuild_written();
+        assert_eq!(blocked(&line, VALUE), None);
+    }
 
     /// Two flights and what follows each: nothing of the second lands
     /// before the card has run it, and nothing behind a flight lands
@@ -3218,8 +3266,8 @@ struct Sent {
     back: Vec<Declared>,
     /// What was taken off it to be done on the card.
     own: Option<card_steps::Taken>,
-    /// Title-memory ranges written when its shader textures are copied back.
-    texture_back_ranges: Vec<(usize, usize)>,
+    /// Title-memory destinations of both deferred readback paths.
+    readback_ranges: Vec<(usize, usize)>,
     /// Its bottom-of-pipe writes.
     writes: Vec<(usize, crate::queue::Written, usize)>,
 }
@@ -3237,7 +3285,7 @@ struct Flight {
     back: Vec<Declared>,
     /// The list of ours that ran ahead of them ([`card_steps`]).
     own: Option<card_steps::Taken>,
-    texture_back_ranges: Vec<(usize, usize)>,
+    readback_ranges: Vec<(usize, usize)>,
 }
 
 /// One thing in the line of what waits for the card, in order.
@@ -3251,8 +3299,8 @@ enum Late {
 
 struct Line {
     line: Vec<Late>,
-    /// The title memory the flights' shaders and texture readbacks may write
-    /// (address, end), in order and joined.
+    /// The title memory the flights' shaders, readbacks and deferred writes
+    /// may write (address, end), in order and joined.
     written: Vec<(usize, usize)>,
     /// Host lists in the flights.
     lists: usize,
@@ -3275,21 +3323,60 @@ struct Line {
     landing: Vec<card_steps::Writer>,
 }
 
+impl Line {
+    const fn new() -> Self {
+        Self {
+            line: Vec::new(),
+            written: Vec::new(),
+            lists: 0,
+            target: 0,
+            settling: false,
+            poke: false,
+            landed: Vec::new(),
+            in_hand: Vec::new(),
+            landing: Vec::new(),
+        }
+    }
+
+    fn add_flight(&mut self, sent: Sent, fence: u64, lists: Vec<crate::list::Detached>, order: Vec<usize>) {
+        let Sent { number, card, back, own, readback_ranges, writes } = sent;
+        join_ranges(
+            &mut self.written,
+            back.iter().flat_map(|(_, ranges)| ranges.iter().copied())
+                .chain(readback_ranges.iter().copied())
+                .chain(writes.iter().map(|&(at, _, bytes)| (at, at + bytes))),
+        );
+        self.lists += order.len().max(1);
+        self.target = fence;
+        self.line.push(Late::Run(Flight { number, fence, lists, order, card, back, own, readback_ranges }));
+        self.line.extend(writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
+    }
+
+    /// Refresh the index after the previous prefix has finished landing.
+    fn rebuild_written(&mut self) {
+        self.written.clear();
+        self.lists = 0;
+        let mut ranges = Vec::new();
+        for item in &self.line {
+            match item {
+                Late::Run(flight) => {
+                    self.lists += flight.order.len().max(1);
+                    ranges.extend(flight.back.iter().flat_map(|(_, ranges)| ranges.iter().copied()));
+                    ranges.extend(flight.readback_ranges.iter().copied());
+                }
+                Late::Write(at, _, bytes) => ranges.push((*at, *at + *bytes)),
+                Late::Signal(..) => {}
+            }
+        }
+        join_ranges(&mut self.written, ranges);
+    }
+}
+
 // SAFETY: D3D12 objects (free-threaded) and host lists nothing records
 // into; touched under the lock.
 unsafe impl Send for Line {}
 
-static LINE: Mutex<Line> = Mutex::new(Line {
-    line: Vec::new(),
-    written: Vec::new(),
-    lists: 0,
-    target: 0,
-    settling: false,
-    poke: false,
-    landed: Vec::new(),
-    in_hand: Vec::new(),
-    landing: Vec::new(),
-});
+static LINE: Mutex<Line> = Mutex::new(Line::new());
 /// Told when a flight joins [`LINE`] or it is poked.
 static LINE_MOVED: std::sync::Condvar = std::sync::Condvar::new();
 
@@ -3706,8 +3793,7 @@ pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&H
     for list in &ahead {
         let deferred = list.deferred();
         written.extend(deferred.writes.iter().map(|&(at, _, bytes)| (at, at + bytes)));
-        written.extend(deferred.backs.iter().map(|&(_, at, [row, rows, pitch])| (at, at + rows.saturating_sub(1) * pitch + row)));
-        written.extend(deferred.texture_backs.iter().map(crate::texback::Back::range));
+        written.extend(deferred.readback_ranges());
     }
     let mut joined = Vec::new();
     join_ranges(&mut joined, written);
@@ -5597,36 +5683,14 @@ impl Host {
         RELAY_STATS[4].fetch_add(landing.elapsed().as_micros() as u64, Ordering::Relaxed);
         {
             let mut line = line();
-            let Line {
-                line: items,
-                written,
-                lists,
-                settling,
-                poke,
-                landed: kept,
-                in_hand,
-                landing,
-                ..
-            } = &mut *line;
-            kept.extend(landed);
-            in_hand.clear();
-            landing.clear();
-            // What is still in the air, from the flights that are.
-            written.clear();
-            *lists = 0;
-            let mut ranges = Vec::new();
-            for item in items.iter() {
-                if let Late::Run(flight) = item {
-                    *lists += flight.order.len().max(1);
-                    ranges.extend(flight.back.iter().flat_map(|(_, r)| r.iter().copied()));
-                    ranges.extend(flight.texture_back_ranges.iter().copied());
-                }
-            }
-            join_ranges(written, ranges);
-            *settling = false;
+            line.landed.extend(landed);
+            line.in_hand.clear();
+            line.landing.clear();
+            line.rebuild_written();
+            line.settling = false;
             // The landed lists are reset, and what queues hold looked at,
             // by the helper thread (they take locks a waiter may hold).
-            *poke = true;
+            line.poke = true;
         }
         LINE_MOVED.notify_all();
         LINE_LANDED.notify_all();
@@ -5836,28 +5900,8 @@ impl Host {
         let sizes = crate::memory::asked_sizes(order.iter().map(|&i| lists[i].host()));
         let most = {
             let mut line = line();
-            let Line { line: items, written, lists: flying, target, .. } = &mut *line;
-            join_ranges(
-                written,
-                sent.back
-                    .iter()
-                    .flat_map(|(_, ranges)| ranges.iter().copied())
-                    .chain(sent.texture_back_ranges.iter().copied()),
-            );
-            *flying += order.len();
-            *target = *submitted;
-            items.push(Late::Run(Flight {
-                number: sent.number,
-                fence: *target,
-                lists,
-                order,
-                card: sent.card,
-                back: sent.back,
-                own: sent.own,
-                texture_back_ranges: sent.texture_back_ranges,
-            }));
-            items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
-            *flying >= late_most()
+            line.add_flight(sent, *submitted, lists, order);
+            line.lists >= late_most()
         };
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
@@ -5892,27 +5936,7 @@ impl Host {
         let number = sent.number;
         {
             let mut line = line();
-            let Line { line: items, written, lists: flying, target, .. } = &mut *line;
-            join_ranges(
-                written,
-                sent.back
-                    .iter()
-                    .flat_map(|(_, ranges)| ranges.iter().copied())
-                    .chain(sent.texture_back_ranges.iter().copied()),
-            );
-            *flying += 1;
-            *target = *submitted;
-            items.push(Late::Run(Flight {
-                number,
-                fence: *target,
-                lists: Vec::new(),
-                order: Vec::new(),
-                card: sent.card,
-                back: sent.back,
-                own: sent.own,
-                texture_back_ranges: sent.texture_back_ranges,
-            }));
-            items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
+            line.add_flight(sent, *submitted, Vec::new(), Vec::new());
         }
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         LINE_MOVED.notify_one();
@@ -6409,9 +6433,9 @@ impl Host {
             }
             split.part(5);
             let back = crate::picked::with(declared, &picked.written);
-            let mut texture_back_ranges = Vec::new();
+            let mut readback_ranges = Vec::new();
             for list in runs {
-                texture_back_ranges.extend(list.deferred().texture_backs.iter().map(crate::texback::Back::range));
+                readback_ranges.extend(list.deferred().readback_ranges());
             }
             let writes = runs.iter().flat_map(|l| l.deferred().writes.clone()).collect();
             SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
@@ -6423,7 +6447,7 @@ impl Host {
                 card,
                 back,
                 own,
-                texture_back_ranges,
+                readback_ranges,
                 writes,
             };
             batch.give_back();

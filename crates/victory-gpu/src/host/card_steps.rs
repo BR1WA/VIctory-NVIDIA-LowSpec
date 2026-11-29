@@ -148,17 +148,7 @@ pub(super) fn writers(items: &[Late]) -> Vec<Writer> {
                         copy: false,
                     }));
                 }
-                for &i in &flight.order {
-                    for &(_, at, [row, rows, pitch]) in &flight.lists[i].host().deferred().backs {
-                        out.push(Writer {
-                            shadow: None,
-                            from: at,
-                            to: at + rows.saturating_sub(1) * pitch + row,
-                            copy: false,
-                        });
-                    }
-                }
-                out.extend(flight.texture_back_ranges.iter().map(|&(from, to)| Writer {
+                out.extend(flight.readback_ranges.iter().map(|&(from, to)| Writer {
                     shadow: None,
                     from,
                     to,
@@ -975,7 +965,7 @@ mod tests {
             card: None,
             back: Vec::new(),
             own: None,
-            texture_back_ranges: vec![(100, 200)],
+            readback_ranges: vec![(100, 200)],
         })]);
         assert_eq!(active.len(), 1);
         assert_eq!(holder(&active, 125, 175).err(), Some("a read-back or a value behind a flight is written there"));

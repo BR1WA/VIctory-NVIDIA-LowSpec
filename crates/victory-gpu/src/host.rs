@@ -494,6 +494,7 @@ fn sweep() {
     crate::residency::refresh();
     let video_memory = host().and_then(|h| h.video_memory());
     crate::residency::update_video_memory(video_memory);
+    crate::shadow::trim_snapshots();
     if crate::residency::pressured() || crate::residency::shared_vram_pressured() {
         trim_spare_chunks();
         trim_preludes();

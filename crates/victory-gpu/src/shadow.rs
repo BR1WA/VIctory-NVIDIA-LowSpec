@@ -1462,7 +1462,13 @@ mod relay_tests {
 }
 
 /// Snapshot memory kept for reuse, in descending capacity order.
-static POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+struct SnapshotPool {
+    buffers: Vec<Vec<u8>>,
+    used: u64,
+}
+
+static POOL: Mutex<SnapshotPool> = Mutex::new(SnapshotPool { buffers: Vec::new(), used: 0 });
+const PRESSURED_SNAPSHOT_BYTES: usize = 32 << 20;
 
 /// An empty buffer with room for `n` bytes, from the pool if it has one
 /// of about that size: a small copy's snapshot took the 174 MB buffer kept
@@ -1471,7 +1477,8 @@ static POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 fn pooled(n: usize) -> Vec<u8> {
     let cached = {
         let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-        take_snapshot(&mut pool, n)
+        pool.used = crate::host::moment();
+        take_snapshot(&mut pool.buffers, n)
     };
     // Allocation can enter the kernel. The relay can return a snapshot while
     // the submitting thread allocates a missing size.
@@ -1526,15 +1533,20 @@ fn give_back(v: Vec<u8>) {
     let (most, kept_bytes) = (snapshots_kept(), snapshots_kept_bytes());
     let gone = {
         let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-        keep_snapshot(&mut pool, v, most, kept_bytes)
+        pool.used = crate::host::moment();
+        if crate::residency::pressured() {
+            insert_snapshot(&mut pool.buffers, v);
+            retain_small_snapshots(&mut pool.buffers, most, kept_bytes.min(PRESSURED_SNAPSHOT_BYTES))
+        } else {
+            keep_snapshot(&mut pool.buffers, v, most, kept_bytes)
+        }
     };
     // Returning the allocations to the kernel can take milliseconds.
     drop(gone);
 }
 
 fn keep_snapshot(pool: &mut Vec<Vec<u8>>, v: Vec<u8>, most: usize, kept_bytes: usize) -> Vec<Vec<u8>> {
-    let index = pool.partition_point(|held| held.capacity() >= v.capacity());
-    pool.insert(index, v);
+    insert_snapshot(pool, v);
     let (mut kept, mut total) = (0, 0usize);
     for v in pool.iter().take(most) {
         total = total.saturating_add(v.capacity());
@@ -1544,6 +1556,71 @@ fn keep_snapshot(pool: &mut Vec<Vec<u8>>, v: Vec<u8>, most: usize, kept_bytes: u
         kept += 1;
     }
     pool.split_off(kept)
+}
+
+fn insert_snapshot(pool: &mut Vec<Vec<u8>>, v: Vec<u8>) {
+    let index = pool.partition_point(|held| held.capacity() >= v.capacity());
+    pool.insert(index, v);
+}
+
+/// Retain the smallest buffers without exceeding either limit, including
+/// when the largest buffer would have been kept on a healthy host.
+fn retain_small_snapshots(pool: &mut Vec<Vec<u8>>, most: usize, mut bytes: usize) -> Vec<Vec<u8>> {
+    let mut keep = 0;
+    for buffer in pool.iter().rev().take(most) {
+        let Some(left) = bytes.checked_sub(buffer.capacity()) else { break };
+        bytes = left;
+        keep += 1;
+    }
+    if keep == 0 {
+        return std::mem::take(pool);
+    }
+    let first = pool.len() - keep;
+    pool.drain(..first).collect()
+}
+
+/// Sweeps spare snapshots only. Live snapshots are owned by their shadows.
+pub(crate) fn trim_snapshots() {
+    let idle_ms = crate::host::ram_idle_ms(crate::residency::headroom());
+    let (most, bytes) = (snapshots_kept(), snapshots_kept_bytes().min(PRESSURED_SNAPSHOT_BYTES));
+    let gone = {
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        // Evaluate idleness under the same lock that updates the timestamp.
+        if pool.buffers.is_empty() {
+            return;
+        }
+        if crate::host::long_ago(pool.used, idle_ms, 4) {
+            std::mem::take(&mut pool.buffers)
+        } else if crate::residency::pressured() {
+            retain_small_snapshots(&mut pool.buffers, most, bytes)
+        } else {
+            return;
+        }
+    };
+    drop(gone);
+}
+
+#[cfg(test)]
+#[test]
+fn pressured_snapshot_pool_obeys_both_limits_even_with_one_oversized_buffer() {
+    const MIB: usize = 1 << 20;
+    let mut pool = Vec::new();
+    for bytes in [2, 174, 16, 4, 27, 8] {
+        insert_snapshot(&mut pool, Vec::with_capacity(bytes * MIB));
+    }
+    let capacity = |buffers: &[Vec<u8>]| buffers.iter().map(Vec::capacity).sum::<usize>();
+    let gone = retain_small_snapshots(&mut pool, 256, PRESSURED_SNAPSHOT_BYTES);
+    assert_eq!(capacity(&gone), 201 * MIB);
+    assert_eq!(capacity(&pool), 30 * MIB);
+    assert_eq!(pool.iter().map(Vec::capacity).collect::<Vec<_>>(), [16, 8, 4, 2].map(|n| n * MIB));
+    assert_eq!(capacity(&retain_small_snapshots(&mut pool, 2, PRESSURED_SNAPSHOT_BYTES)), 24 * MIB);
+    assert_eq!(capacity(&pool), 6 * MIB);
+    assert_eq!(capacity(&retain_small_snapshots(&mut pool, 0, PRESSURED_SNAPSHOT_BYTES)), 6 * MIB);
+    assert!(pool.is_empty());
+
+    insert_snapshot(&mut pool, Vec::with_capacity(174 * MIB));
+    assert_eq!(capacity(&retain_small_snapshots(&mut pool, 256, PRESSURED_SNAPSHOT_BYTES)), 174 * MIB);
+    assert!(pool.is_empty());
 }
 
 #[cfg(test)]
@@ -3309,7 +3386,7 @@ pub(crate) fn memory() -> [u64; 6] {
     };
     let (kept, kept_bytes) = {
         let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-        (pool.len() as u64, pool.iter().map(|v| v.capacity() as u64).sum::<u64>())
+        (pool.buffers.len() as u64, pool.buffers.iter().map(|v| v.capacity() as u64).sum::<u64>())
     };
     [
         LIVE[0].load(Ordering::Relaxed),

@@ -487,6 +487,7 @@ fn sweep() {
     crate::residency::refresh();
     if crate::residency::pressured() {
         trim_spare_chunks();
+        trim_preludes();
     }
     crate::pool::room(host().and_then(|h| h.video_memory()));
     crate::pipeline::trim_library();
@@ -883,6 +884,30 @@ pub fn on_failure(report: fn(&str) -> !) {
 pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
     let mut text = what.to_string();
     if let Some(host) = host() {
+        // Record exact host RAM, OS commit, VRAM, and pool state at failure time
+        // so release-build crashes always show whether commit or VRAM exhausted.
+        {
+            use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+            let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+            m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+            let mem_ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
+            let vram = host.video_memory();
+            tracing::error!(
+                avail_phys_mib = mem_ok.then_some(m.ullAvailPhys >> 20),
+                avail_commit_mib = mem_ok.then_some(m.ullAvailPageFile >> 20),
+                total_commit_mib = mem_ok.then_some(m.ullTotalPageFile >> 20),
+                vram_used_mib = vram.map(|[_, used, ..]| used >> 20),
+                vram_budget_mib = vram.map(|[budget, ..]| budget >> 20),
+                shadow_span_mib = crate::shadow::live_span_bytes() >> 20,
+                texture_staging_mib = crate::texture::live_staging_bytes() >> 20,
+                spare_scratch_mib = ALIVE[4].load(Ordering::Relaxed) >> 20,
+                game_gpu_tex_mib = crate::resource::KINDS[1].load(Ordering::Relaxed) >> 20,
+                preludes_alive = PRELUDES_ALIVE.load(Ordering::Relaxed),
+                allocator_trims_list = ALLOCATOR_TRIMS[0].load(Ordering::Relaxed),
+                allocator_trims_prelude = ALLOCATOR_TRIMS[1].load(Ordering::Relaxed),
+                "host GPU failure memory snapshot"
+            );
+        }
         // SAFETY: a plain query.
         if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
             text.push_str(&format!("; device removed: {e}"));
@@ -1444,8 +1469,37 @@ impl Drop for HostList {
     }
 }
 
-/// The most preludes [`PRELUDES`] keeps.
-const PRELUDES_KEPT: usize = 256;
+/// Maximum idle preludes [`PRELUDES`] keeps, scaled proportionally to host
+/// physical RAM (~8 per GiB, clamped 64..=256: 128 on 16 GiB, 256 on 32+ GiB).
+fn preludes_kept() -> usize {
+    static KEPT: OnceLock<usize> = OnceLock::new();
+    *KEPT.get_or_init(|| {
+        const GIB: u64 = 1 << 30;
+        match total_physical_ram() {
+            Some(bytes) => ((bytes.div_ceil(GIB)).saturating_mul(8) as usize).clamp(64, 256),
+            None => 128,
+        }
+    })
+}
+
+/// Under host memory pressure, release excess idle prelude command allocators
+/// so driver commit returns to the OS instead of piling up during transitions.
+fn trim_preludes() {
+    let keep = if crate::residency::critical_commit() { 16 } else { 32 };
+    let gone: Vec<(Prelude, u64)> = {
+        let mut kept = PRELUDES.lock().unwrap_or_else(|e| e.into_inner());
+        if kept.len() <= keep {
+            return;
+        }
+        let drain_count = kept.len() - keep;
+        kept.drain(..drain_count).collect()
+    };
+    let n = gone.len() as u64;
+    if n > 0 {
+        PRELUDES_ALIVE.fetch_sub(n, Ordering::Relaxed);
+        drop(gone);
+    }
+}
 
 fn prelude_pool() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -7062,7 +7116,7 @@ impl HostList {
         }
     }
 
-    /// Its prelude to [`PRELUDES`] (or gone, past [`PRELUDES_KEPT`]). Only
+    /// Its prelude to [`PRELUDES`] (or gone, past [`preludes_kept`]). Only
     /// after the list's last submission finished.
     pub(crate) fn give_prelude(&self) {
         if !prelude_pool() {
@@ -7072,7 +7126,7 @@ impl HostList {
             return;
         };
         let mut kept = PRELUDES.lock().unwrap_or_else(|e| e.into_inner());
-        if kept.len() < PRELUDES_KEPT {
+        if kept.len() < preludes_kept() {
             kept.push(prelude);
         } else {
             drop(kept);

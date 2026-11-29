@@ -2,8 +2,14 @@ use super::{
     A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER,
     RIGHT_STICK, UP, VIEW, X, Y,
 };
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
+
+const DEFAULT_BINDINGS: &str = include_str!("../../../../bindings.ini");
+
+/// True while the user's most recent input came from an XInput controller,
+/// pausing mouse recentering until a keyboard/mouse binding is pressed.
+static CONTROLLER_ACTIVE: AtomicBool = AtomicBool::new(false);
 use std::time::{Duration, Instant};
 use windows_sys::Win32::{
     Foundation::{HWND, POINT, RECT},
@@ -110,11 +116,27 @@ fn parse(file: &str) -> Result<Bindings, String> {
 }
 
 fn load() -> Option<Bindings> {
-    let file = std::env::var_os("VICTORY_MNK_BINDINGS")?;
-    match std::fs::read_to_string(file)
-        .map_err(|e| e.to_string())
-        .and_then(|s| parse(&s))
-    {
+    if std::env::var_os("VICTORY_MNK").is_some_and(|v| v == "0") {
+        return None;
+    }
+    let raw = match std::env::var_os("VICTORY_MNK_BINDINGS") {
+        Some(file) => match std::fs::read_to_string(file) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("Mouse and keyboard disabled: {e}");
+                return None;
+            }
+        },
+        None => {
+            #[cfg(test)]
+            {
+                return None;
+            }
+            #[cfg(not(test))]
+            DEFAULT_BINDINGS.to_owned()
+        }
+    };
+    match parse(&raw) {
         Ok(b) => Some(b),
         Err(e) => {
             eprintln!("Mouse and keyboard disabled: {e}");
@@ -144,6 +166,24 @@ fn config() -> Option<Arc<Bindings>> {
 
 pub(crate) fn enabled() -> bool {
     config().is_some()
+}
+
+pub(crate) fn cursor_hidden() -> bool {
+    enabled() && !CONTROLLER_ACTIVE.load(Relaxed)
+}
+
+/// Switches away from mouse capture when an XInput controller has active input.
+pub(crate) fn note_controller(pad: &PadState) {
+    let active = pad.buttons != 0
+        || pad.left_trigger > 0.1
+        || pad.right_trigger > 0.1
+        || pad.left_x.abs() > 0.15
+        || pad.left_y.abs() > 0.15
+        || pad.right_x.abs() > 0.15
+        || pad.right_y.abs() > 0.15;
+    if active {
+        CONTROLLER_ACTIVE.store(true, Relaxed);
+    }
 }
 
 #[derive(Default)]
@@ -241,6 +281,30 @@ pub(super) fn sample() -> Option<PadState> {
             ..Default::default()
         };
     }
+    let held = |vk: u8| (unsafe { GetAsyncKeyState(vk.into()) }) < 0;
+    let axes = b
+        .axes
+        .each_ref()
+        .map(|keys| u8::from(keys.iter().copied().any(held)) as f32);
+    let buttons = b
+        .buttons
+        .iter()
+        .filter(|(vk, _)| held(*vk))
+        .fold(0, |v, (_, bit)| v | bit);
+    let mnk_key_active = buttons != 0 || axes.iter().any(|&v| v > 0.0);
+    if CONTROLLER_ACTIVE.load(Relaxed) {
+        if mnk_key_active {
+            CONTROLLER_ACTIVE.store(false, Relaxed);
+            m.centered = false;
+            m.velocity = [0.0; 2];
+            m.stick = [0.0; 2];
+        } else {
+            m.centered = false;
+            m.velocity = [0.0; 2];
+            m.stick = [0.0; 2];
+            return Some(PadState::default());
+        }
+    }
     let now = Instant::now();
     let elapsed = m
         .last
@@ -256,17 +320,8 @@ pub(super) fn sample() -> Option<PadState> {
         m.update_look(delta, now, elapsed, b.sensitivity);
         m.last = Some(now);
     }
-    let held = |vk: u8| (unsafe { GetAsyncKeyState(vk.into()) }) < 0;
-    let axes = b
-        .axes
-        .each_ref()
-        .map(|keys| u8::from(keys.iter().copied().any(held)) as f32);
     Some(PadState {
-        buttons: b
-            .buttons
-            .iter()
-            .filter(|(vk, _)| held(*vk))
-            .fold(0, |v, (_, bit)| v | bit),
+        buttons,
         left_trigger: axes[0],
         right_trigger: axes[1],
         left_x: axes[3] - axes[2],

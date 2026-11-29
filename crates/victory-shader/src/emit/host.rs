@@ -64,6 +64,8 @@ fn err(e: windows::core::Error) -> String {
 
 impl Host {
     /// The default adapter, or WARP with `warp` (or `VICTORY_WARP=1`).
+    /// Tests can request the high-performance adapter with
+    /// `VICTORY_TEST_HIGH_PERFORMANCE=1`.
     pub fn new(warp: bool) -> Result<Self, String> {
         let warp = warp || std::env::var("VICTORY_WARP").is_ok_and(|v| v == "1");
         // SAFETY: plain D3D12/DXGI calls with valid out pointers.
@@ -85,7 +87,15 @@ impl Host {
                 let adapter: IDXGIAdapter = factory.EnumWarpAdapter().map_err(err)?;
                 D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
             } else {
-                D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
+                if cfg!(test) && std::env::var_os("VICTORY_TEST_HIGH_PERFORMANCE").is_some_and(|v| v == "1") {
+                    let factory: IDXGIFactory6 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(err)?;
+                    let adapter: IDXGIAdapter1 = factory.EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE).map_err(err)?;
+                    let desc = adapter.GetDesc1().map_err(err)?;
+                    eprintln!("high-performance shader test adapter {:04x}:{:04x}", desc.VendorId, desc.DeviceId);
+                    D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
+                } else {
+                    D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
+                }
                 // A machine without a graphics card gives the software
                 // adapter as its default device (a hosted test runner,
                 // whose first adapter is a display stub that cannot make a

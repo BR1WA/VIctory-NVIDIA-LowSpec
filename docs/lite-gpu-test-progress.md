@@ -8,4 +8,16 @@ The remaining GPU failure, `indirect::tests::host_list_records_held_runs`, origi
 
 The optional indirect-merge path can still share the binding for a run of compute dispatches. It records each dispatch individually at its own argument offset to preserve every record. The original held-run test passed with its expected sum of 15, the serial GPU suite reported 433 passed and 35 ignored, and the Windows release build passed. Title multi-record commands outside the optional merge path still need separate coverage. Lite's bridge logged zero eligible merges at about 4,280 indirect executions per frame, so a gameplay benefit from enabling the merge remains unmeasured.
 
-The four inherited hardware shader failures remain tracked separately. The existing bridge cannot identify whether the faces used a truncated shader-visible slot. The face investigation still needs the actual draw's slot index and generation.
+The existing bridge cannot identify whether the faces used a truncated shader-visible slot. The face investigation still needs the actual draw's slot index and generation.
+
+## Hardware shader tests on a hybrid GPU
+
+The four inherited shader tests were rerun on each adapter. The default device was the AMD iGPU (`1002:1638`, wave64). Three fixtures requesting `WaveSize(32)` were refused there, and a nested waterfall fixture returned zeros for lanes 8–23. The RTX 3070 Laptop device (`10de:249d`, wave32) passed all four with the existing translator and assertions. The WARP exclusions already specified by the individual tests remain in effect. This isolates the original reports to the selected adapter and leaves the AMD waterfall mismatch unresolved. [D3D12 wave capability fields](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_feature_data_d3d12_options1)
+
+The shader harness accepts `VICTORY_TEST_HIGH_PERFORMANCE=1` for tests. Set it in the test shell and run the following command from the worktree root. It prints the selected adapter with `--nocapture`. [DXGI adapter ordering](https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_6/nf-dxgi1_6-idxgifactory6-enumadapterbygpupreference)
+
+```powershell
+$env:VICTORY_TEST_HIGH_PERFORMANCE = '1'
+cargo test --locked -p victory-shader --lib -- ds_min_max_f32_order v_permlane16_and_x16_read whole_wave_f64_sum lanes_load_from_the_buffer --test-threads=1 --nocapture
+Remove-Item Env:\VICTORY_TEST_HIGH_PERFORMANCE
+```

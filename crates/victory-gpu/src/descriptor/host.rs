@@ -1454,6 +1454,8 @@ pub(crate) enum Told {
     Later(u64, u64),
     /// No room on the card ([`HostHeap::texture_slot_held`]): until frame.
     Held(u64),
+    /// No staging space for this speculative upload: retry from this frame.
+    RetryGrowth(u64),
 }
 
 /// The slots due, taken from the queue ([`TextureQueue::due_and_census`]):
@@ -1532,6 +1534,12 @@ impl TextureQueue {
         if let Some(w) = self.same(index, write) {
             w.due = w.due.max(due);
             self.held.insert(index, write);
+        }
+    }
+
+    fn retry_growth(&mut self, index: u32, write: u64, due: u64) {
+        if let Some(w) = self.same(index, write) {
+            w.due = w.due.max(due);
         }
     }
 
@@ -2509,6 +2517,7 @@ impl HostHeap {
                 }
                 Told::Later(at, most) => textures.later(index, write, at, most),
                 Told::Held(due) => textures.hold(index, write, due),
+                Told::RetryGrowth(due) => textures.retry_growth(index, write, due),
             }
         }
     }
@@ -2581,6 +2590,10 @@ impl HostHeap {
     /// See [`TextureQueue::hold`].
     pub(crate) fn texture_slot_held(&self, index: u32, write: u64, due: u64) {
         self.queue(super::queue_site::TELL).hold(index, write, due);
+    }
+
+    pub(crate) fn texture_slot_retry_growth(&self, index: u32, write: u64, due: u64) {
+        self.queue(super::queue_site::TELL).retry_growth(index, write, due);
     }
 
     /// See [`TextureQueue::room`].
@@ -7135,7 +7148,7 @@ void main() {
             return; // no host GPU
         };
         for heap in [&a, &b] {
-            for i in 0..6 {
+            for i in 0..7 {
                 heap.queue_texture(i, true, false, 10);
             }
         }
@@ -7151,6 +7164,7 @@ void main() {
             (4, Told::Held(30)),
             // A write the queue does not hold any more: dropped.
             (5, Told::Done(None)),
+            (6, Told::RetryGrowth(11)),
         ];
         let mut told: Vec<_> = what.iter().map(|&(i, t)| (i, if i == 5 { 0 } else { w(i) }, 10, t)).collect();
         a.texture_slots_told(&mut told);
@@ -7161,14 +7175,38 @@ void main() {
         b.texture_slot_later(3, w(3), 10, 4);
         b.texture_slot_held(4, w(4), 30);
         b.texture_slot_done(5, 0, None);
+        b.texture_slot_retry_growth(6, w(6), 11);
         for at in [10, 11, 12, 14, 30, u64::MAX] {
             assert_eq!(due(&a, at), due(&b, at), "due at {at}");
         }
-        for i in 0..6 {
+        for i in 0..7 {
             assert_eq!(a.texture_slot_checked(i), b.texture_slot_checked(i));
             assert_eq!(a.texture_slot_mapped(i), b.texture_slot_mapped(i));
             assert_eq!(a.texture_slot_write(i).map(|w| w != 0), b.texture_slot_write(i).map(|w| w != 0));
         }
+    }
+
+    #[test]
+    fn growth_retry_leaves_other_texture_work_due_and_retains_the_original_generation() {
+        let mut queue = TextureQueue::with_marks(std::sync::Arc::new(QueueMarks::new(8)));
+        queue.written(1, 9, 0, false);
+        queue.written(2, 9, 0, false);
+        let due = queue.due(9, 8);
+        let [(index, first_write), (other, other_write)] = due[..] else { panic!("expected both slots") };
+        queue.retry_growth(index, first_write, 10);
+        assert_eq!(queue.room(9), 0);
+        assert_eq!(queue.due(9, 8), [(other, other_write)]);
+        // The other slot can use committed staging during this pass.
+        queue.done(other, other_write);
+        assert!(queue.due(9, 8).is_empty());
+        assert_eq!(queue.due(10, 8), [(index, first_write)]);
+        assert_eq!(queue.due_and_census(10).1[4], 1);
+        queue.written(index, 10, 0, false);
+        queue.retry_growth(index, first_write, 11);
+        let next = queue.due(10, 8);
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].0, index);
+        assert_ne!(next[0].1, first_write);
     }
 
     /// The queue's marks say which slots it holds, by the write of each

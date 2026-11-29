@@ -1029,6 +1029,12 @@ fn create() -> windows::core::Result<Host> {
                 tracing::info!("host device on the software adapter (WARP)");
             }
             res
+        } else if cfg!(test) && crate::switch::on("VICTORY_TEST_HIGH_PERFORMANCE") {
+            let factory: IDXGIFactory6 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
+            let adapter: IDXGIAdapter1 = factory.EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)?;
+            let desc = adapter.GetDesc1()?;
+            eprintln!("high-performance GPU test adapter {:04x}:{:04x}", desc.VendorId, desc.DeviceId);
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)
         } else {
             let res = D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device);
             if res.is_ok() {
@@ -3103,8 +3109,15 @@ static RELAY_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atom
 /// `completed`: everything ahead of the first flight it has not run. A
 /// later flight never lands before an earlier one, and what follows a
 /// flight (its bottom-of-pipe writes, signals) never before the flight.
-fn landable(line: &[Option<u64>], completed: u64) -> usize {
-    line.iter().position(|f| f.is_some_and(|f| f > completed)).unwrap_or(line.len())
+fn landable(line: impl Iterator<Item = Option<u64>>, completed: u64) -> (usize, Option<u64>) {
+    let mut prefix = 0;
+    for fence in line {
+        if fence.is_some_and(|value| value > completed) {
+            return (prefix, fence);
+        }
+        prefix += 1;
+    }
+    (prefix, None)
 }
 
 /// For one plan of copies in the card's memory, with [`relay`]: `flags`
@@ -3124,7 +3137,7 @@ fn flagged_pieces(flags: &[(usize, u32, bool)]) -> Vec<(usize, u32)> {
 
 #[cfg(test)]
 mod relay_tests {
-    use super::{Line, Sent, WHY_READ, blocked_by, flagged_pieces, landable};
+    use super::{Line, Sent, WHY_READ, blocked_by, flagged_pieces, join_ranges, landable};
 
     #[test]
     fn cpu_upload_fills_wait_for_readbacks_and_deferred_values_to_land() {
@@ -3168,6 +3181,33 @@ mod relay_tests {
         assert_eq!(blocked(&line, VALUE), None);
     }
 
+    #[test]
+    fn joined_ranges_preserve_byte_coverage_and_reuse_storage() {
+        let mut state = 29u32;
+        for n in 0..192 {
+            let mut ranges = Vec::with_capacity(n);
+            let storage = ranges.as_ptr();
+            let mut expected = [false; 128];
+            let more = (0..n).map(|_| {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                let from = (state >> 25) as usize;
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                let to = (from + (state >> 28) as usize).min(expected.len());
+                expected[from..to].fill(true);
+                (from, to)
+            });
+            join_ranges(&mut ranges, more);
+            assert_eq!(ranges.as_ptr(), storage);
+            assert!(ranges.windows(2).all(|pair| pair[0].1 < pair[1].0));
+            let mut actual = [false; 128];
+            for (from, to) in ranges {
+                assert!(from < to);
+                actual[from..to].fill(true);
+            }
+            assert_eq!(actual, expected);
+        }
+    }
+
     /// Two flights and what follows each: nothing of the second lands
     /// before the card has run it, and nothing behind a flight lands
     /// before the flight.
@@ -3175,17 +3215,17 @@ mod relay_tests {
     fn flights_land_in_the_order_they_were_sent() {
         // Flight (fence 5), its write, a signal, flight (fence 6), its write.
         let line = [Some(5), None, None, Some(6), None];
-        assert_eq!(landable(&line, 4), 0);
-        assert_eq!(landable(&line, 5), 3);
-        assert_eq!(landable(&line, 6), 5);
-        assert_eq!(landable(&line, u64::MAX), 5);
+        assert_eq!(landable(line.into_iter(), 4), (0, Some(5)));
+        assert_eq!(landable(line.into_iter(), 5), (3, Some(6)));
+        assert_eq!(landable(line.into_iter(), 6), (5, None));
+        assert_eq!(landable(line.into_iter(), u64::MAX), (5, None));
         // Signals with no flight ahead land at once; behind one they wait.
-        assert_eq!(landable(&[None, None], 0), 2);
-        assert_eq!(landable(&[None, Some(9), None], 8), 1);
-        assert_eq!(landable(&[], 3), 0);
+        assert_eq!(landable([None, None].into_iter(), 0), (2, None));
+        assert_eq!(landable([None, Some(9), None].into_iter(), 8), (1, Some(9)));
+        assert_eq!(landable(std::iter::empty(), 3), (0, None));
         // After the first three landed, the rest when its turn comes.
-        assert_eq!(landable(&line[3..], 5), 0);
-        assert_eq!(landable(&line[3..], 6), 2);
+        assert_eq!(landable(line[3..].iter().copied(), 5), (0, Some(6)));
+        assert_eq!(landable(line[3..].iter().copied(), 6), (2, None));
     }
 
     /// A piece flagged under one range of a plan is fetched under every
@@ -3420,14 +3460,18 @@ fn touches(ranges: &[(usize, usize)], from: usize, to: usize) -> bool {
 fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
     ranges.extend(more.into_iter().filter(|r| r.0 < r.1));
     ranges.sort_unstable();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for &(from, to) in ranges.iter() {
-        match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
+    let mut kept = 0;
+    for i in 0..ranges.len() {
+        let (from, to) = ranges[i];
+        if kept != 0 && from <= ranges[kept - 1].1 {
+            let last = &mut ranges[kept - 1];
+            last.1 = last.1.max(to);
+        } else {
+            ranges[kept] = (from, to);
+            kept += 1;
         }
     }
-    *ranges = out;
+    ranges.truncate(kept);
 }
 
 /// Whether anything is in the air.
@@ -4138,20 +4182,16 @@ fn relay_worker() {
                     line = RELAY_MOVED.wait(line).unwrap_or_else(|e| e.into_inner());
                     continue;
                 }
-                let fences: Vec<Option<u64>> = line
-                    .line
-                    .iter()
-                    .map(|l| match l {
-                        Late::Run(flight) => Some(flight.fence),
-                        _ => None,
-                    })
-                    .collect();
                 // SAFETY: a plain query.
                 let completed = unsafe { host.fence.GetCompletedValue() };
-                let n = landable(&fences, completed);
+                let fences = line.line.iter().map(|l| match l {
+                    Late::Run(flight) => Some(flight.fence),
+                    _ => None,
+                });
+                let (n, next) = landable(fences, completed);
                 if n == 0 {
                     // The first thing is a flight the card has not run.
-                    break Err(fences[0].unwrap_or(0));
+                    break Err(next.expect("nonempty line with no completed prefix"));
                 }
                 line.settling = true;
                 let items: Vec<Late> = line.line.drain(..n).collect();

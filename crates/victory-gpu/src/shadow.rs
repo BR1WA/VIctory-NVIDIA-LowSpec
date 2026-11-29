@@ -1932,7 +1932,59 @@ pub(crate) fn take_snapshots() {
     if snaps.is_empty() {
         return;
     }
+    #[cfg(feature = "diagnostics")]
+    {
+        let bytes = snaps.iter().map(|(_, _, bytes)| *bytes as u64).sum();
+        SNAPSHOT_BATCHES.record(bytes);
+    }
     wide(copy_jobs(snaps));
+}
+
+#[cfg(feature = "diagnostics")]
+struct SnapshotBatches {
+    count: [std::sync::atomic::AtomicU64; 5],
+    bytes: [std::sync::atomic::AtomicU64; 5],
+}
+
+#[cfg(feature = "diagnostics")]
+impl SnapshotBatches {
+    const fn new() -> Self {
+        Self {
+            count: [const { std::sync::atomic::AtomicU64::new(0) }; 5],
+            bytes: [const { std::sync::atomic::AtomicU64::new(0) }; 5],
+        }
+    }
+
+    fn record(&self, bytes: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let bucket = [4 << 20, 16 << 20, 32 << 20, 64 << 20].partition_point(|&limit| bytes >= limit);
+        self.bytes[bucket].fetch_add(bytes, Relaxed);
+        self.count[bucket].fetch_add(1, Relaxed);
+    }
+
+    fn take(&self) -> ([u64; 5], [u64; 5]) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (self.count.each_ref().map(|v| v.swap(0, Relaxed)), self.bytes.each_ref().map(|v| v.swap(0, Relaxed)))
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+static SNAPSHOT_BATCHES: SnapshotBatches = SnapshotBatches::new();
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn log_snapshot_batches() {
+    let (count, bytes) = SNAPSHOT_BATCHES.take();
+    if count == [0; 5] && bytes == [0; 5] {
+        return;
+    }
+    tracing::info!(
+        below_4_count = count[0], below_4_bytes = bytes[0],
+        from_4_count = count[1], from_4_bytes = bytes[1],
+        from_16_count = count[2], from_16_bytes = bytes[2],
+        from_32_count = count[3], from_32_bytes = bytes[3],
+        from_64_count = count[4], from_64_bytes = bytes[4],
+        "snapshot batches by MiB"
+    );
 }
 
 /// `copies` (from, to, bytes) as pieces of work of about [`WIDE_JOB`]
@@ -2109,6 +2161,18 @@ mod wide_tests {
     use super::{Job, PIECE, WIDE_JOB, copy_jobs, find_pieces, wide};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn snapshot_batches_report_boundaries_and_drain() {
+        const MIB: u64 = 1 << 20;
+        let meter = super::SnapshotBatches::new();
+        for bytes in [1, 4 * MIB - 1, 4 * MIB, 16 * MIB - 1, 16 * MIB, 32 * MIB, 64 * MIB] {
+            meter.record(bytes);
+        }
+        assert_eq!(meter.take(), ([2, 2, 1, 1, 1], [4 * MIB, 20 * MIB - 1, 16 * MIB, 32 * MIB, 64 * MIB]));
+        assert_eq!(meter.take(), ([0; 5], [0; 5]));
+    }
 
     /// Every job runs once, however many there are, and `wide` returns
     /// only when all have.

@@ -1,0 +1,7 @@
+# Lite snapshot batch diagnostics
+
+The preserved bridge reports about 235 MiB of snapshot payload per frame in a late section. It gives no batch-size distribution. On the Ryzen 7 5800H, an offline AVX2 streaming-store probe helped a 96 MiB working set but slowed two warm single-block cases. The retail build retains its current copy routine.
+
+With `--profile diag --features diagnostics`, `snapshot batches by MiB` reports counts and bytes for five bins. The bins are below 4, 4 to below 16, 16 to below 32, 32 to below 64, and 64 MiB or more. The meter measures the total bytes queued to `take_snapshots` in each nonempty batch. The two counters for each bin are drained independently, so a concurrent sample can straddle a meter boundary. Use sums over multiple samples. The feature also reports the existing texture upload admission guards. [Upload admission counters](https://github.com/BR1WA/VIctory-NVIDIA-LowSpec/blob/optimization/lite-upload-telemetry/docs/lite-offline-validation.md)
+
+The regression test checks every bucket boundary and the reset. The diagnostic build uses one pass over the batch ranges and two relaxed atomic increments per batch. An alternating, release-optimized CPU harness measured median incremental costs of 3.7 ns for one range, 9.3 ns for 32, 34.6 ns for 128, and 258 ns for 1,024. This measures uncontended counter bookkeeping and excludes logging and the title. The regular release excludes the meter. Record this profile once after collecting comparable release runs, because diagnostic logging changes the workload.

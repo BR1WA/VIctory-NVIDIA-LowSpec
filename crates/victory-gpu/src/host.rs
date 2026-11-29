@@ -10351,6 +10351,7 @@ impl Meter {
                     put[2] / 1e6,
                     put[3]
                 );
+                crate::shadow::log_snapshot_batches();
                 traffic::line(self.copy_stats_frames as f64);
                 crate::copystat::log(std::mem::take(&mut self.copy_stats_frames) as f64);
                 for (why, n) in drops.iter().take(40) {

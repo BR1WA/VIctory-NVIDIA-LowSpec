@@ -18,6 +18,7 @@ fn memory_status() -> Option<MEMORYSTATUSEX> {
 // The texture sweep may run for seconds inside a single submitted frame.
 static NEXT_COMMIT_SAMPLE: AtomicU64 = AtomicU64::new(0);
 static AVAILABLE_COMMIT: AtomicU64 = AtomicU64::new(u64::MAX);
+static TOTAL_COMMIT: AtomicU64 = AtomicU64::new(0);
 static RETRY_UPLOAD_AT: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn allocation_error(error: &windows::core::Error) {
@@ -42,7 +43,7 @@ pub(crate) fn upload_refused() -> bool {
     crate::host::coarse_ms() < RETRY_UPLOAD_AT.load(Ordering::Relaxed)
 }
 
-fn sample_commit(now: u64) -> u64 {
+fn sample_commit_pair(now: u64) -> (u64, u64) {
     let next = NEXT_COMMIT_SAMPLE.load(Ordering::Relaxed);
     if now >= next
         && NEXT_COMMIT_SAMPLE
@@ -51,22 +52,31 @@ fn sample_commit(now: u64) -> u64 {
         && let Some(status) = memory_status()
     {
         AVAILABLE_COMMIT.store(status.ullAvailPageFile, Ordering::Relaxed);
+        TOTAL_COMMIT.store(status.ullTotalPageFile, Ordering::Relaxed);
     }
-    AVAILABLE_COMMIT.load(Ordering::Relaxed)
+    (AVAILABLE_COMMIT.load(Ordering::Relaxed), TOTAL_COMMIT.load(Ordering::Relaxed))
 }
 
-fn has_upload_reserve(commit: u64, bake: bool) -> bool {
-    // Keep a protective floor against Rust/game OOM aborts without starving
-    // bindless world textures or one-shot ped decoration bakes when steady-state
-    // commit headroom sits in the 1-4 GiB range on 32 GiB hosts.
-    commit >= if bake { 256 * MIB } else { 512 * MIB }
+fn has_upload_reserve(commit: u64, total_commit: u64, bake: bool) -> bool {
+    // Percentage-based commit reserve (scales across 16-64+ GiB hosts) so
+    // transitions retain headroom for command allocators and shader compiles.
+    let floor = if bake {
+        (total_commit / 40).clamp(384 * MIB, 1024 * MIB)
+    } else {
+        (total_commit / 20).clamp(1024 * MIB, 3072 * MIB)
+    };
+    commit >= floor
 }
 
-fn has_growth_reserve(commit: u64, bake: bool) -> bool {
+fn has_growth_reserve(commit: u64, total_commit: u64, bake: bool) -> bool {
     // Growing a fresh 64 MiB upload block for speculative bindless prefetch
-    // requires more headroom than reusing slices already committed inside the
-    // staging pool.
-    commit >= if bake { 256 * MIB } else { 1024 * MIB }
+    // requires more commit headroom than reusing already-committed pool slices.
+    let floor = if bake {
+        (total_commit / 32).clamp(512 * MIB, 1536 * MIB)
+    } else {
+        (total_commit * 8 / 100).clamp(1536 * MIB, 4096 * MIB)
+    };
+    commit >= floor
 }
 
 /// Leave commit for game allocations and submissions already in flight while
@@ -76,7 +86,8 @@ pub(crate) fn admit_texture_pass(bake: bool) -> bool {
     if now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) {
         return false;
     }
-    has_upload_reserve(sample_commit(now), bake)
+    let (avail, total) = sample_commit_pair(now);
+    has_upload_reserve(avail, total, bake)
 }
 
 /// Whether the staging allocator may commit a brand-new OS upload buffer
@@ -87,7 +98,8 @@ pub(crate) fn allow_staging_growth(bake: bool) -> bool {
     if now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) {
         return false;
     }
-    has_growth_reserve(sample_commit(now), bake)
+    let (avail, total) = sample_commit_pair(now);
+    has_growth_reserve(avail, total, bake)
 }
 
 pub(crate) fn limited_host_ram() -> bool {
@@ -95,21 +107,28 @@ pub(crate) fn limited_host_ram() -> bool {
     *LIMITED.get_or_init(|| memory_status().is_some_and(|s| s.ullTotalPhys <= 32 * GIB))
 }
 
-fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
+fn next_pressure(was: bool, physical: u64, total_physical: u64, commit: u64, total_commit: u64) -> bool {
+    let enter_phys = (total_physical * 20 / 100).clamp(3 * GIB, 8 * GIB);
+    let clear_phys = (total_physical * 28 / 100).clamp(5 * GIB, 12 * GIB);
+    let enter_commit = (total_commit * 15 / 100).clamp(4 * GIB, 10 * GIB);
+    let clear_commit = (total_commit * 22 / 100).clamp(6 * GIB, 14 * GIB);
     if was {
-        physical < 5 * GIB || commit < 6 * GIB
+        physical < clear_phys || commit < clear_commit
     } else {
-        physical <= 3 * GIB || commit <= 4 * GIB
+        physical <= enter_phys || commit <= enter_commit
     }
 }
 
 /// Called by the once-per-second submission sweep. A failed sample keeps the last good state.
 pub(crate) fn refresh() {
     let Some(status) = memory_status() else { return };
-    let (physical, commit) = (status.ullAvailPhys, status.ullAvailPageFile);
+    let (physical, total_physical) = (status.ullAvailPhys, status.ullTotalPhys);
+    let (commit, total_commit) = (status.ullAvailPageFile, status.ullTotalPageFile);
+    AVAILABLE_COMMIT.store(commit, Ordering::Relaxed);
+    TOTAL_COMMIT.store(total_commit, Ordering::Relaxed);
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
     let was = pressured();
-    let pressure = next_pressure(was, physical, commit);
+    let pressure = next_pressure(was, physical, total_physical, commit, total_commit);
     if pressure != was {
         PRESSURED.store(pressure, Ordering::Relaxed);
         if pressure {
@@ -139,11 +158,17 @@ pub(crate) fn pressured() -> bool {
     PRESSURED.load(Ordering::Relaxed)
 }
 
-/// True when OS commit headroom is critically low (< 1.5 GiB) or an allocation
-/// just failed with `E_OUTOFMEMORY`, requiring emergency throttling.
+/// True when OS commit headroom is critically low (< 7% of total commit, min
+/// 2 GiB) or an allocation just failed with `E_OUTOFMEMORY`, requiring
+/// emergency throttling.
 pub(crate) fn critical_commit() -> bool {
     let now = crate::host::coarse_ms();
-    now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) || sample_commit(now) < 1536 * MIB
+    if now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) {
+        return true;
+    }
+    let (avail, total) = sample_commit_pair(now);
+    let floor = (total * 7 / 100).clamp(2 * GIB, 4 * GIB);
+    avail < floor
 }
 
 /// A soft per-frame admission limit. A single texture can cross it. The
@@ -164,27 +189,29 @@ mod tests {
 
     #[test]
     fn bake_and_lookahead_leave_room_for_live_game_allocations() {
+        let total = 32 * GIB;
         for (commit, bake, lookahead, growth) in [
-            (128 * MIB, false, false, false),
-            (256 * MIB, true, false, false),
-            (512 * MIB, true, true, false),
-            (768 * MIB, true, true, false),
-            (1024 * MIB, true, true, true),
+            (256 * MIB, false, false, false),
+            (900 * MIB, true, false, false),
+            (1700 * MIB, true, true, false),
+            (2700 * MIB, true, true, true),
         ] {
-            assert_eq!(has_upload_reserve(commit, true), bake);
-            assert_eq!(has_upload_reserve(commit, false), lookahead);
-            assert_eq!(has_growth_reserve(commit, false), growth);
+            assert_eq!(has_upload_reserve(commit, total, true), bake);
+            assert_eq!(has_upload_reserve(commit, total, false), lookahead);
+            assert_eq!(has_growth_reserve(commit, total, false), growth);
         }
     }
 
     #[test]
     fn either_constraint_enters_pressure_and_both_must_recover() {
-        assert!(next_pressure(false, 12 * GIB, 4 * GIB));
-        assert!(next_pressure(false, 3 * GIB, 16 * GIB));
-        assert!(next_pressure(true, 4 * GIB, 7 * GIB));
-        assert!(next_pressure(true, 6 * GIB, 5 * GIB));
-        assert!(!next_pressure(true, 5 * GIB, 6 * GIB));
-        assert!(!next_pressure(false, 4 * GIB, 5 * GIB));
+        let total_phys = 16 * GIB;
+        let total_commit = 40 * GIB;
+        assert!(next_pressure(false, 12 * GIB, total_phys, 5 * GIB, total_commit));
+        assert!(next_pressure(false, 3 * GIB, total_phys, 16 * GIB, total_commit));
+        assert!(next_pressure(true, 4 * GIB, total_phys, 10 * GIB, total_commit));
+        assert!(next_pressure(true, 6 * GIB, total_phys, 7 * GIB, total_commit));
+        assert!(!next_pressure(true, 6 * GIB, total_phys, 10 * GIB, total_commit));
+        assert!(!next_pressure(false, 6 * GIB, total_phys, 10 * GIB, total_commit));
     }
 
     #[test]

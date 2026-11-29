@@ -1494,8 +1494,15 @@ fn allocator_refresh(
     let Some(secs) = allocator_trim() else {
         return false;
     };
+    let effective_secs = if crate::residency::critical_commit() {
+        secs.min(2)
+    } else if crate::residency::pressured() {
+        secs.min(8)
+    } else {
+        secs
+    };
     let now = now_ms();
-    if now.saturating_sub(*made) < secs * 1000 {
+    if now.saturating_sub(*made) < effective_secs * 1000 {
         return false;
     }
     let Some(host) = host() else {
@@ -3115,13 +3122,18 @@ fn default_late_most_for_ram(total_phys_bytes: Option<u64>) -> usize {
 
 fn late_most() -> usize {
     static MOST: OnceLock<usize> = OnceLock::new();
-    *MOST.get_or_init(|| {
+    let base = *MOST.get_or_init(|| {
         std::env::var("VICTORY_LATE_WAIT_LISTS")
             .ok()
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or_else(|| default_late_most_for_ram(total_physical_ram()))
             .max(1)
-    })
+    });
+    if crate::residency::critical_commit() {
+        (base / 2).max(64).min(base)
+    } else {
+        base
+    }
 }
 
 /// Whether a submission with bottom-of-pipe writes may fly

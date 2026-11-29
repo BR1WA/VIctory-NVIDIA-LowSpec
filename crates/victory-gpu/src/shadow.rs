@@ -41,8 +41,9 @@ pub(crate) struct Shadow {
     start: u64,
     len: u64,
     /// Per-page copy timestamps, unseen-page count, and whole-range records
-    /// combined under a single lock to avoid double-locking on every refresh.
-    copied: Mutex<CopiedState>,
+    /// combined under a single RwLock so concurrent `nothing_new_in` checks
+    /// across worker threads do not contend on popular buffers.
+    copied: RwLock<CopiedState>,
     /// Whether the memory is write-watched: unknown, yes, no.
     watched: AtomicU8,
     /// Ranges shaders of a submission not yet copied back may be writing:
@@ -779,7 +780,7 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
             continue;
         };
         let written: std::collections::HashMap<usize, u64> = written.into_iter().collect();
-        let copied = shadow.copied.lock().unwrap_or_else(|e| e.into_inner()).pages.clone();
+        let copied = shadow.copied.read().unwrap_or_else(|e| e.into_inner()).pages.clone();
         for (i, &at) in copied.iter().enumerate() {
             let page = start / PAGE + i;
             if at == 0 || written.get(&page).is_some_and(|&w| w > at) {
@@ -3076,7 +3077,7 @@ pub(crate) fn window_use() -> [u64; 8] {
     let mut out = [0u64; 8];
     let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
     for s in loose.values() {
-        let copied = s.copied.lock().unwrap_or_else(|e| e.into_inner());
+        let copied = s.copied.read().unwrap_or_else(|e| e.into_inner());
         let pages = (copied.pages.len().saturating_sub(copied.unseen)) as u64;
         out[0] += (pages * PAGE as u64).min(s.len);
         if crate::host::references(&s.buffer) > 1 {
@@ -3275,7 +3276,7 @@ impl Shadow {
             gpu,
             start,
             len,
-            copied: Mutex::new(CopiedState::new(pages as usize)),
+            copied: RwLock::new(CopiedState::new(pages as usize)),
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
             has_pending: std::sync::atomic::AtomicBool::new(false),
@@ -3808,7 +3809,7 @@ impl Shadow {
             return true;
         }
         let base = start / PAGE;
-        let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        let copied = self.copied.read().unwrap_or_else(|e| e.into_inner());
         busy.into_iter().any(|(a, e)| match crate::watch::asked(a, e) {
             Some((_, written)) => !stale_pages_in(base, &copied.pages, a, e, &written).is_empty(),
             None => true,
@@ -3870,7 +3871,7 @@ impl Shadow {
                 return true;
             };
             let stale: Vec<usize> = {
-                let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+                let copied = self.copied.read().unwrap_or_else(|e| e.into_inner());
                 stale_pages_in(base, &copied.pages, a, e, &written)
             };
             if stale.is_empty() {
@@ -3944,7 +3945,7 @@ impl Shadow {
             drop(before);
             drop(merging);
             {
-                let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+                let mut copied = self.copied.write().unwrap_or_else(|e| e.into_inner());
                 for page in taken {
                     copied.set(page - base, now);
                 }
@@ -4085,7 +4086,7 @@ impl Shadow {
         {
             return false;
         }
-        let state = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        let state = self.copied.read().unwrap_or_else(|e| e.into_inner());
         let ranged = state.ranged_for(from, to);
         let same = crate::watch::nothing_new_in(j, from, to, start / PAGE, &state.pages, ranged, state.unseen == 0);
         #[cfg(feature = "diagnostics")]
@@ -4205,7 +4206,7 @@ impl Shadow {
     fn copy_stale(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)]) -> usize {
         let base = self.start as usize / PAGE;
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
-        let mut state = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.copied.write().unwrap_or_else(|e| e.into_inner());
         let ranged = if crate::watch::light() { state.ranged_for(from, to) } else { 0 };
         let mut runs: Vec<(usize, usize, bool)> = Vec::new();
         let mut again_at: Vec<(usize, u64)> = Vec::new();
@@ -4946,7 +4947,7 @@ impl Shadow {
         let Some(page) = block.checked_sub(self.start as usize / PAGE) else {
             return false;
         };
-        let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        let mut copied = self.copied.write().unwrap_or_else(|e| e.into_inner());
         let Some(&at) = copied.pages.get(page) else {
             return false;
         };

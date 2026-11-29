@@ -158,6 +158,12 @@ pub(super) fn writers(items: &[Late]) -> Vec<Writer> {
                         });
                     }
                 }
+                out.extend(flight.texture_back_ranges.iter().map(|&(from, to)| Writer {
+                    shadow: None,
+                    from,
+                    to,
+                    copy: false,
+                }));
                 out.extend(flight.own.iter().flat_map(Taken::copied));
             }
             Late::Write(at, _, bytes) => out.push(Writer {
@@ -958,6 +964,28 @@ pub(super) fn log(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn texture_readback_blocks_the_card_fill_holder() {
+        let active = writers(&[Late::Run(Flight {
+            number: 1,
+            fence: 1,
+            lists: Vec::new(),
+            order: Vec::new(),
+            card: None,
+            back: Vec::new(),
+            own: None,
+            texture_back_ranges: vec![(100, 200)],
+        })]);
+        assert_eq!(active.len(), 1);
+        assert_eq!(holder(&active, 125, 175).err(), Some("a read-back or a value behind a flight is written there"));
+        assert_eq!(holder(&active, 199, 220).err(), Some("a read-back or a value behind a flight is written there"));
+        // Adjacent reads still resolve through the ordinary shadow lookup.
+        for (from, to) in [(80, 100), (200, 220)] {
+            let span = |result: Result<Arc<Shadow>, _>| result.map(|shadow| shadow.span());
+            assert_eq!(span(holder(&active, from, to)), span(holder(&[], from, to)));
+        }
+    }
 
     fn copy(dst: usize, src: usize, len: usize, asked: bool) -> Does {
         Does::Copy { dst, src, len, asked }

@@ -139,6 +139,30 @@ impl Back {
     pub(crate) fn range(&self) -> (usize, usize) {
         (self.ticket.at, self.ticket.end)
     }
+
+    #[cfg(test)]
+    pub(crate) fn test_range(buffer: ID3D12Resource, at: usize, end: usize) -> Self {
+        use victory_formats::texture::{Desc, Dimension, Layout, Swizzle};
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: 1,
+            height: 1,
+            depth: 1,
+            mips: 1,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::LINEAR,
+        }).expect("synthetic readback layout");
+        Self {
+            buffer,
+            footprints: Vec::new(),
+            rows: Vec::new(),
+            mips: 1,
+            layout,
+            ticket: Arc::new(Ticket { owner: 0, at, end, valid: AtomicBool::new(true) }),
+        }
+    }
 }
 
 /// Records a host copy from a texture already in COPY_SOURCE.

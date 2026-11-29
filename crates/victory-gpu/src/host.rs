@@ -3707,6 +3707,7 @@ pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&H
         let deferred = list.deferred();
         written.extend(deferred.writes.iter().map(|&(at, _, bytes)| (at, at + bytes)));
         written.extend(deferred.backs.iter().map(|&(_, at, [row, rows, pitch])| (at, at + rows.saturating_sub(1) * pitch + row)));
+        written.extend(deferred.texture_backs.iter().map(crate::texback::Back::range));
     }
     let mut joined = Vec::new();
     join_ranges(&mut joined, written);
@@ -12041,6 +12042,30 @@ mod refresh_tests {
 mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at the top of this file
     use super::Batch;
     use std::sync::Arc;
+
+    #[test]
+    fn texture_readback_blocks_joining_dependent_submission_parts() {
+        let Some(host) = super::host() else { return };
+        let ahead = host.new_list().expect("first list");
+        let buffer = host.read_back_buffer(256).expect("test readback storage");
+        const FROM: usize = 0x20_0000;
+        const TO: usize = 0x28_0000;
+        const FILL: usize = 0x2_0000;
+        ahead.deferred().texture_backs.push(crate::texback::Back::test_range(buffer, FROM, TO));
+
+        for (source, expected) in [
+            (FROM + 0x1000, false),
+            (FROM - FILL + 1, false),
+            (FROM - FILL, true),
+            (TO, true),
+        ] {
+            let next = host.new_list().expect("dependent list");
+            // These ranges are checked by the planner only. The lists are
+            // never submitted, so none of these addresses are dereferenced.
+            next.defer_fill(0x1000 as *mut u8, source as *const u8, FILL);
+            assert_eq!(super::joinable(std::iter::once(&ahead), &[&next]), expected, "{source:#x}");
+        }
+    }
 
     #[test]
     fn a_texture_is_checked_once_per_submission() {

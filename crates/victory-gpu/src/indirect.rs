@@ -3272,8 +3272,8 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
 
     /// Runs of executions joined ([`merge`]): a run held back is recorded
     /// by the next title call before anything else, and by the list's close
-    /// at the latest, as one execution of its records a batch's slots apart
-    /// with a signature of that stride; each record runs once. With the
+    /// at the latest. Compute dispatches a batch's slots apart share the
+    /// binding and still run each record once. With the
     /// debug layer on, nothing recorded is invalid.
     #[test]
     fn host_list_records_held_runs() {

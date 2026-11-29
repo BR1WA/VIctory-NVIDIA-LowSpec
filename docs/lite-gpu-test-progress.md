@@ -8,6 +8,8 @@ The remaining GPU failure, `indirect::tests::host_list_records_held_runs`, origi
 
 The optional indirect-merge path can still share the binding for a run of compute dispatches. It records each dispatch individually at its own argument offset to preserve every record. The original held-run test passed with its expected sum of 15, the serial GPU suite reported 433 passed and 35 ignored, and the Windows release build passed. Title multi-record commands outside the optional merge path still need separate coverage. Lite's bridge logged zero eligible merges at about 4,280 indirect executions per frame, so a gameplay benefit from enabling the merge remains unmeasured.
 
+A follow-up probe logged adapter IDs explicitly. Only the AMD iGPU (`1002:1638`) reproduced the omitted records. The RTX 3070 Laptop (`10de:249d`) and WARP each executed all three records at both strides, with and without a count buffer. The single-record fallback is a compatibility fix for the optional merged-compute path.
+
 The existing bridge cannot identify whether the faces used a truncated shader-visible slot. The face investigation still needs the actual draw's slot index and generation.
 
 ## Hardware shader tests on a hybrid GPU

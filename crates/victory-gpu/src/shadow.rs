@@ -131,11 +131,11 @@ struct RoState {
     dirty: Vec<(usize, usize)>,
 }
 
-/// Read-only VRAM replica switches, globals, and counters (`VICTORY_CARD_RO=0`
-/// disables; on by default).
+/// Keep replicas in the hardware fixtures until recorded title bindings carry
+/// their own backing generation through submission and retirement.
 pub(crate) fn card_ro_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_RO").is_none_or(|v| v != "0"))
+    cfg!(test) && *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_RO").is_some_and(|v| v == "1"))
 }
 
 fn card_ro_limit() -> u64 {
@@ -1669,7 +1669,7 @@ fn release_snapshots(gone: Vec<Vec<u8>>, release: Option<&mut crate::host::relea
 /// strictly below the 508 KiB Windows Heap VirtualAlloc cliff). Because `PIECE`
 /// divides `SNAPSHOT_SLAB`, no 64 KiB compare/land piece ever crosses a slab boundary.
 const SNAPSHOT_SLAB: usize = 4 * PIECE;
-const PRESSURED_SLAB_BYTES: usize = 64 << 20;
+const PRESSURED_SLAB_BYTES: usize = PRESSURED_SNAPSHOT_BYTES;
 
 static SLAB_POOL: Mutex<SlabPool> = Mutex::new(SlabPool { slabs: Vec::new(), used: 0 });
 static SLAB_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3]; // allocated, pool hits, saved bytes estimate
@@ -1847,7 +1847,9 @@ impl SparseSnapshot {
 
 impl SnapshotPreimage {
     fn new(base: usize, total: usize) -> Self {
-        if total <= SNAPSHOT_SLAB {
+        static SPARSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let sparse = *SPARSE.get_or_init(|| std::env::var_os("VICTORY_SPARSE_SNAPSHOTS").is_none_or(|v| v != "0"));
+        if total <= SNAPSHOT_SLAB || !sparse {
             Self::Dense(pooled(total))
         } else {
             Self::Sparse(SparseSnapshot::new(base, total))
@@ -3892,8 +3894,7 @@ unsafe impl Send for Shadow {}
 unsafe impl Sync for Shadow {}
 
 impl Shadow {
-    /// The host GPU address of a title address inside the buffer (prefers an
-    /// active read-only VRAM replica when one is resident).
+    /// The GPU address in the canonical backing, used by writers.
     pub(crate) fn gpu(&self, address: u64) -> u64 {
         self.gpu + (address - self.start)
     }

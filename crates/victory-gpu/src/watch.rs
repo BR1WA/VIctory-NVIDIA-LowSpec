@@ -610,14 +610,10 @@ fn ask_once_all(ranges: &[(usize, usize)]) {
         return;
     }
     pieces.sort_unstable();
-    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(pieces.len());
-    for (first, last) in pieces {
-        match merged.last_mut() {
-            Some((_, prev_last)) if first <= *prev_last => *prev_last = (*prev_last).max(last),
-            _ => merged.push((first, last)),
-        }
-    }
-    let pieces = merged;
+    // Keep the individual ranges. Adjacent VAs can occupy different
+    // reservations, so a combined GetWriteWatch query can fail where
+    // both original queries would succeed.
+    pieces.dedup();
     let mut runs: Vec<(usize, usize)> = Vec::new();
     let mut i = 0;
     while i < pieces.len() {
@@ -625,8 +621,8 @@ fn ask_once_all(ranges: &[(usize, usize)]) {
         let mut last = pieces[i].1;
         let mut k = i + 1;
         while k < pieces.len()
-            && pieces[k].0 <= last + AHEAD_GAP
-            && last.max(pieces[k].1) - first <= AHEAD_MAX
+            && (pieces[k].0 < last
+                || (pieces[k].0 <= last + AHEAD_GAP && last.max(pieces[k].1) - first <= AHEAD_MAX))
         {
             last = last.max(pieces[k].1);
             k += 1;

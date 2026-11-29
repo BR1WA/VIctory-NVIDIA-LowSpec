@@ -4186,6 +4186,32 @@ struct RelayFetch {
     had: crate::land::Had,
 }
 
+/// Merge only consecutive regions that are contiguous in both resources.
+/// The piece list itself still owns the offsets used by landing and torn checks.
+fn fetch_runs<T>(
+    pieces: &[(std::sync::Arc<T>, usize, usize, u64)],
+) -> impl Iterator<Item = &[(std::sync::Arc<T>, usize, usize, u64)]> {
+    pieces.chunk_by(|a, b| {
+        std::sync::Arc::ptr_eq(&a.0, &b.0) && a.2 == b.1 && a.3 + (a.2 - a.1) as u64 == b.3
+    })
+}
+
+#[test]
+fn relay_fetch_coalesces_only_contiguous_source_and_destination() {
+    use std::sync::Arc;
+    let a = Arc::new(1);
+    let b = Arc::new(1);
+    let pieces = [
+        (a.clone(), 12, 16, 0),
+        (a.clone(), 16, 20, 4),
+        (a.clone(), 23, 25, 8),
+        (a.clone(), 25, 30, 11),
+        (b, 30, 32, 16),
+        (a, 32, 34, 18),
+    ];
+    assert_eq!(fetch_runs(&pieces).map(|run| run.len()).collect::<Vec<_>>(), [2, 1, 1, 1, 1]);
+}
+
 /// Groups CPU-visible shadows in their first declaration order. Aliasing
 /// shadows with the same title address can hold different baselines.
 fn relay_pc_writes<'a>(declared: impl Iterator<Item = &'a Declared>) -> Vec<Declared> {
@@ -5569,8 +5595,10 @@ impl Host {
             (|| -> windows::core::Result<u64> {
                 allocator.Reset()?;
                 list.Reset(&allocator, None)?;
-                for (shadow, lo, hi, at) in check.as_ref().map_or(&pieces, |c| &c.copies) {
-                    list.CopyBufferRegion(&buffer, *at, &shadow.buffer, *lo as u64, (*hi - *lo) as u64);
+                for run in fetch_runs(check.as_ref().map_or(&pieces, |c| &c.copies)) {
+                    let (shadow, lo, _, at) = &run[0];
+                    let hi = run[run.len() - 1].2;
+                    list.CopyBufferRegion(&buffer, *at, &shadow.buffer, *lo as u64, (hi - *lo) as u64);
                 }
                 list.Close()?;
                 let lists = [Some(list.cast::<ID3D12CommandList>()?)];
@@ -5944,6 +5972,34 @@ impl Host {
         let _ = self.submit(&[list], &[], false);
     }
 
+    /// Bake uploads are ready to publish when their own flight lands.
+    /// Adapted from Wtry's trustno1 #1925 (via 101Leafy 2419fb13, GPL-3.0).
+    /// The caller retains the list until this returns.
+    pub(crate) fn execute_bake_uploads(&self, list: &HostList) {
+        if relay_exact() && late() && crate::switch::on("VICTORY_BAKE_UPLOAD_FLIGHT") {
+            let eligible = {
+                let deferred = list.deferred();
+                deferred.writes.is_empty()
+                    && deferred.backs.is_empty()
+                    && deferred.texture_backs.is_empty()
+                    && deferred.back_wanted.is_empty()
+                    && deferred.copies.iter().all(|step| matches!(step, Step::Texture(_)))
+            };
+            if eligible {
+                let number = self.execute_own(list);
+                if number != 0 {
+                    // The relay has published its prefix by the time it marks
+                    // the flight finished. Subsequent callers can submit while
+                    // this one waits. Title-reading texture steps still go
+                    // through the regular dependency checks in submit.
+                    relay_wait(WHY_SYNC, |_| FINISHED.load(Ordering::Acquire) >= number);
+                    return;
+                }
+            }
+        }
+        self.execute_sync_internal(list);
+    }
+
     /// A queue's submission with [`late`]: the host lists `lists`, taken
     /// from the title's, go to the card in `order` and are not waited for.
     /// They join the line of flights and are settled, with the others in
@@ -6286,6 +6342,30 @@ impl Host {
             && let Some(why) = late_blocked(runs)
         {
             waited_for_flights = true;
+            #[cfg(feature = "diagnostics")]
+            let fill_wait = if why == WHY_READ && crate::switch::on("VICTORY_FILL_WAIT_TRACE") {
+                let (target, written) = {
+                    let line = line();
+                    (line.target, line.written.clone())
+                };
+                let mut fills = 0;
+                let mut overlapping = 0;
+                for list in runs {
+                    for step in &list.deferred().copies {
+                        if let Step::Fill(_, src, len, _) = *step {
+                            fills += 1;
+                            if touches(&written, src, src.saturating_add(len)) {
+                                overlapping += 1;
+                                tracing::debug!(target, src, len, "fill source overlaps a pending publication");
+                            }
+                        }
+                    }
+                }
+                // SAFETY: querying the host's fence needs no queue lock.
+                Some((target, fills, overlapping, unsafe { self.fence.GetCompletedValue() }, FINISHED.load(Ordering::Acquire)))
+            } else {
+                None
+            };
             if relay_exact() && why == WHY_READ {
                 // Only until the flights that may write what is read have
                 // landed: their copy-back's end, not the card's other work.
@@ -6294,6 +6374,13 @@ impl Host {
                 });
             } else {
                 self.settle(&mut submitted, why);
+            }
+            #[cfg(feature = "diagnostics")]
+            if let Some((target, fills, overlapping, gpu_before, published_before)) = fill_wait {
+                // SAFETY: the same fence queried before the wait.
+                let gpu_after = unsafe { self.fence.GetCompletedValue() };
+                let published_after = FINISHED.load(Ordering::Acquire);
+                tracing::info!(target, fills, overlapping, gpu_before, gpu_after, published_before, published_after, "fill dependency wait");
             }
         }
         ahead.part(13);

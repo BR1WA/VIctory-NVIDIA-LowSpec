@@ -2399,10 +2399,11 @@ impl State {
                 self.root_srv_slots.insert(key, (index, saved));
                 match &shadow {
                     Some((a, s)) => {
-                        let buf = s.read_buffer();
+                        let (gpu, replica) = s.read_binding(*a);
+                        let buf = replica.unwrap_or_else(|| s.buffer.clone());
                         // SAFETY: a live buffer.
                         let base = unsafe { buf.GetGPUVirtualAddress() };
-                        let offset = s.read_gpu(*a) - base;
+                        let offset = gpu - base;
                         if biased {
                             // From the 16 bytes below; the shader adds the
                             // rest (`victory_shader::emit::USER_VIEW_BIAS`).
@@ -2969,7 +2970,7 @@ impl State {
                 crate::texture::BAKING.set(false);
                 if bake_list.has_recorded_work() {
                     bake_list.close();
-                    gpu.execute_sync_internal(bake_list);
+                    gpu.execute_bake_uploads(bake_list);
                     bake_list.reset();
                 } else if !sync.publish.is_empty() {
                     crate::host::settle_for_fence();

@@ -1028,6 +1028,7 @@ impl Tells<'_> {
                 }
                 Told::Later(frame, most) => host.texture_slot_later(index, write, frame, most),
                 Told::Held(due) => host.texture_slot_held(index, write, due),
+                Told::RetryGrowth(due) => host.texture_slot_retry_growth(index, write, due),
             });
             return;
         }
@@ -3265,6 +3266,8 @@ impl State {
             BAKE_SERVED.store(0, Ordering::Relaxed);
         }
         let mut served = true;
+        // Limit the extra probes when the adapter cannot grow any staging.
+        let mut growth_deferrals_left = if !required && !baking && asked.is_none() && sync.is_none() { 32 } else { 0 };
         let mut tells = Tells { host, told: Vec::with_capacity(Tells::BATCH) };
         use crate::descriptor::host::Told;
         for ((index, write), knew) in due.into_iter().zip(known) {
@@ -3586,11 +3589,23 @@ impl State {
             // A failed or deferred staging allocation leaves this slot due.
             // Publishing it or marking it served would lose the only retry for
             // some materials.
-            if ahead.is_none()
-                && (crate::residency::take_staging_deferred() || crate::residency::upload_refused())
-            {
-                served = false;
-                break;
+            if ahead.is_none() {
+                let deferred = crate::residency::take_staging_deferred();
+                if crate::residency::upload_refused() {
+                    served = false;
+                    break;
+                }
+                if deferred {
+                    served = false;
+                    // Reusable staging can still be available for another
+                    // slot. Leave this slot's current view in place.
+                    if growth_deferrals_left != 0 && (late || shows_other) {
+                        growth_deferrals_left -= 1;
+                        tells.tell(index, write, Told::RetryGrowth(frame.saturating_add(1)));
+                        continue;
+                    }
+                    break;
+                }
             }
             if let (Some(sync), Some(key), Some(handle)) = (sync.as_deref_mut(), bake_key, heap.handle(index)) {
                 if let Some(copy) = crate::resource::host_copy(resource) {

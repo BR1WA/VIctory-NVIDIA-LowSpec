@@ -1,0 +1,5 @@
+# Validate the named indirect argument and count buffers
+
+The title's indirect execution previously checked a host shadow covering the computed address. A shadow can cover multiple adjacent allocations. The API boundary now checks the supported record stride, maximum extent and count dword against the original resources before looking up any shadow. Padded records and aligned offsets remain supported. A zero maximum records a no-op. Diagnostic omission text distinguishes the invalid ranges. [Upstream validation](https://github.com/101Leafy/victory-leafy/commit/188aa8b3095ff63e3db6a845fc3fdf9782f53d36) · [D3D12 rules for ExecuteIndirect](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12graphicscommandlist-executeindirect)
+
+Three regressions cover each supported record format, padded strides, exact buffer edges, extreme offsets, count width and both title list entry points. The serial GPU suite reported 439 passed, zero failed and 35 ignored. The Windows release build passed. This variant remains independent until a title trace verifies the resource extents used by counted calls.

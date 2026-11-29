@@ -1198,6 +1198,8 @@ pub(crate) fn tabled_reread() -> bool {
 /// What the queue of textures picked by index knows of a title slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Waiting {
+    /// Earliest retry for speculative passes after staging growth was denied.
+    growth_retry: u64,
     /// The frame from which the slot is due.
     due: u64,
     /// The frame it was written in.
@@ -1375,7 +1377,7 @@ impl TextureQueue {
         }
         self.writes += 1;
         let write = self.writes;
-        self.put(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
+        self.put(index, Waiting { due, growth_retry: 0, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
     }
 
     fn remove(&mut self, index: u32) {
@@ -1394,7 +1396,7 @@ impl TextureQueue {
     ///   first 3D frames).
     #[cfg(test)]
     fn due(&self, frame: u64, max: usize) -> Vec<(u32, u64)> {
-        let (due, _) = self.due_and_census(frame);
+        let (due, _) = self.due_and_census(frame, false);
         due.order(max)
     }
 
@@ -1405,7 +1407,7 @@ impl TextureQueue {
     /// slots in the first gameplay area kept it 1-5 ms a pass, and the
     /// title's recording threads, whose every descriptor copy notes its slot
     /// here, waited that long behind it (run timeline, 2026-11-26).
-    fn due_and_census(&self, frame: u64) -> (Due, [u64; 6]) {
+    fn due_and_census(&self, frame: u64, include_growth_deferred: bool) -> (Due, [u64; 6]) {
         let mut due = Due::default();
         let mut c = [self.slots.len() as u64, 0, 0, 0, 0, 0];
         for (&index, w) in &self.slots {
@@ -1421,6 +1423,9 @@ impl TextureQueue {
                 c[1] += 1;
                 if !again {
                     c[4] = c[4].max(frame.saturating_sub(w.written));
+                }
+                if !include_growth_deferred && w.growth_retry > frame {
+                    continue;
                 }
                 if w.looks > 0 || w.mapped > 0 {
                     // (Only these can wait for a look again: `recheck`
@@ -1539,7 +1544,7 @@ impl TextureQueue {
 
     fn retry_growth(&mut self, index: u32, write: u64, due: u64) {
         if let Some(w) = self.same(index, write) {
-            w.due = w.due.max(due);
+            w.growth_retry = w.growth_retry.max(due);
         }
     }
 
@@ -1591,7 +1596,7 @@ impl TextureQueue {
         self.writes += 1;
         let write = self.writes;
         let due = self.slots.get(&index).map_or(due, |w| w.due.min(due));
-        self.put(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
+        self.put(index, Waiting { due, growth_retry: 0, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
     }
 
     /// Bytes of slot `index`'s memory that were mapped at its last upload
@@ -2468,7 +2473,7 @@ impl HostHeap {
     /// ([`TextureQueue::census`]).
     #[cfg(test)]
     pub(crate) fn texture_slots_due(&self, frame: u64, max: usize) -> (Vec<(u32, u64)>, [u64; 6]) {
-        let (due, census) = self.queue(super::queue_site::DUE).due_and_census(frame);
+        let (due, census) = self.queue(super::queue_site::DUE).due_and_census(frame, false);
         (if max == 0 { Vec::new() } else { due.order(max) }, census)
     }
 
@@ -2478,8 +2483,10 @@ impl HostHeap {
     /// [`TextureQueue::checked`] said of it then, read in the same take of
     /// the lock (the pass asked it slot by slot, under the lock each time);
     /// and the queue's counts ([`TextureQueue::census`]).
-    pub(crate) fn texture_slots_due_known(&self, frame: u64, max: usize) -> (Vec<(u32, u64)>, Vec<Option<Checked>>, [u64; 6]) {
-        let (due, census) = self.queue(super::queue_site::DUE).due_and_census(frame);
+    pub(crate) fn texture_slots_due_known(
+        &self, frame: u64, max: usize, include_growth_deferred: bool,
+    ) -> (Vec<(u32, u64)>, Vec<Option<Checked>>, [u64; 6]) {
+        let (due, census) = self.queue(super::queue_site::DUE).due_and_census(frame, include_growth_deferred);
         let (order, known) = if max == 0 { (Vec::new(), Vec::new()) } else { due.ordered(max) };
         (order, known, census)
     }
@@ -6673,7 +6680,7 @@ void main() {
         assert_eq!(q.census(9)[2], 1);
         // The census made with the slots due is the census.
         for at in [0, 9, frame, u64::MAX] {
-            assert_eq!(q.due_and_census(at).1, q.census(at));
+            assert_eq!(q.due_and_census(at, false).1, q.census(at));
         }
         q.done(17, w17);
         assert!(!q.due(u64::MAX, 100).iter().any(|d| d.0 == 17));
@@ -6720,7 +6727,7 @@ void main() {
         assert_eq!((c[2], c[5]), (1, 1));
         assert_eq!(c[4], 15, "the oldest is slot 2's write, not slot 1's");
         for at in [0, 12, 20] {
-            assert_eq!(q.due_and_census(at).1, q.census(at));
+            assert_eq!(q.due_and_census(at, false).1, q.census(at));
         }
     }
 
@@ -7129,14 +7136,14 @@ void main() {
         q.recheck(31, w31, 5, (0x2000, 4096), 9, 0, 2);
         let w32 = write(&q, 32);
         q.later(32, w32, 2, 4);
-        let (order, known) = q.due_and_census(u64::MAX).0.ordered(100);
+        let (order, known) = q.due_and_census(u64::MAX, false).0.ordered(100);
         assert_eq!(order, q.due(u64::MAX, 100));
         assert_eq!(known.len(), order.len());
         for (&(index, _), knew) in order.iter().zip(&known) {
             assert_eq!(*knew, q.checked(index));
         }
         assert_eq!(known.iter().filter(|k| k.is_some()).count(), 1);
-        let (order, known) = q.due_and_census(u64::MAX).0.ordered(1);
+        let (order, known) = q.due_and_census(u64::MAX, false).0.ordered(1);
         assert_eq!((order.len(), known.len()), (1, 1));
     }
 
@@ -7196,11 +7203,13 @@ void main() {
         queue.retry_growth(index, first_write, 10);
         assert_eq!(queue.room(9), 0);
         assert_eq!(queue.due(9, 8), [(other, other_write)]);
+        assert_eq!(queue.due_and_census(9, true).0.order(8), due);
+        assert_eq!(queue.due_and_census(9, false).1[1], 2);
         // The other slot can use committed staging during this pass.
         queue.done(other, other_write);
         assert!(queue.due(9, 8).is_empty());
         assert_eq!(queue.due(10, 8), [(index, first_write)]);
-        assert_eq!(queue.due_and_census(10).1[4], 1);
+        assert_eq!(queue.due_and_census(10, false).1[4], 1);
         queue.written(index, 10, 0, false);
         queue.retry_growth(index, first_write, 11);
         let next = queue.due(10, 8);

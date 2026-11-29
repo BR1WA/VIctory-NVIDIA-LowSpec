@@ -3168,9 +3168,10 @@ impl State {
             before(0, || host.texture_slots_waiting(frame));
         }
         let required = PASS_BUDGET.get().is_some_and(|(_, _, bake)| bake);
+        let speculative = !required && !baking && asked.is_none() && sync.is_none();
         // (And what the queue knew of each, `known`: see `Tells`.)
         let (mut due, mut known, census) =
-            before(2, || host.texture_slots_due_known(frame, if baking { 1 << 16 } else { 4096 }));
+            before(2, || host.texture_slots_due_known(frame, if baking { 1 << 16 } else { 4096 }, !speculative));
         // (Those that are due later after all that are due.)
         let on_time = due.len();
         if baking {
@@ -3178,7 +3179,7 @@ impl State {
                 let taken: std::collections::HashSet<u32> = due.iter().map(|&(index, _)| index).collect();
                 static AHEAD: AtomicU64 = AtomicU64::new(u64::MAX);
                 let again = AHEAD.swap(frame, Ordering::Relaxed) == frame;
-                let (ahead, ahead_known, _) = host.texture_slots_due_known(frame + BAKE_AHEAD[usize::from(again)], 1 << 16);
+                let (ahead, ahead_known, _) = host.texture_slots_due_known(frame + BAKE_AHEAD[usize::from(again)], 1 << 16, true);
                 for (slot, knew) in ahead.into_iter().zip(ahead_known) {
                     if !taken.contains(&slot.0) {
                         due.push(slot);
@@ -3267,7 +3268,7 @@ impl State {
         }
         let mut served = true;
         // Limit the extra probes when the adapter cannot grow any staging.
-        let mut growth_deferrals_left = if !required && !baking && asked.is_none() && sync.is_none() { 32 } else { 0 };
+        let mut growth_deferrals_left = if speculative { 32 } else { 0 };
         let mut tells = Tells { host, told: Vec::with_capacity(Tells::BATCH) };
         use crate::descriptor::host::Told;
         for ((index, write), knew) in due.into_iter().zip(known) {

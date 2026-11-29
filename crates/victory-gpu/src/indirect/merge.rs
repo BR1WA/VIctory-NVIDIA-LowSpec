@@ -1,6 +1,6 @@
 //! Indirect executions joined (`VICTORY_INDIRECT_MERGE=1`, off by default):
 //! an execution of one record that comes right after another on the same
-//! host list is recorded with it, as one `ExecuteIndirect` of more records,
+//! host list can reuse the first execution's binding,
 //! when nothing could tell the two apart:
 //!
 //! - no title call that records into the list came between them (a draw,
@@ -23,7 +23,8 @@
 //!   refreshed or copied, so binding again would record the same state;
 //! - its record lies right after the run's last in the same scratch buffer,
 //!   the run's step apart (a window's step, or a batch's slot). The run is
-//!   recorded with a signature of that stride.
+//!   recorded with a signature of that stride. Compute dispatches in a
+//!   run still record one `ExecuteIndirect` per record.
 //!
 //! The run's execution is held back ([`Held`]) until the list records
 //! anything else: every title call that may record into the list, the
@@ -217,7 +218,19 @@ impl Held {
         // recorded since: everything that records records this first); the
         // run's records are in `buffer`, which `self` holds; the signature
         // is cached for the process.
-        unsafe { list.ExecuteIndirect(&self.signature, run.records, &self.buffer, run.at, None, 0) };
+        unsafe {
+            if run.records > 1 && run.kind == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH.0 as u32 {
+                // A hardware adapter ran only the first record of a
+                // multi-record compute dispatch. Single-record calls ran
+                // every dispatch with the same binding and arguments.
+                let stride = u64::from(run.step);
+                for i in 0..u64::from(run.records) {
+                    list.ExecuteIndirect(&self.signature, 1, &self.buffer, run.at + i * stride, None, 0);
+                }
+            } else {
+                list.ExecuteIndirect(&self.signature, run.records, &self.buffer, run.at, None, 0);
+            }
+        }
     }
 }
 
@@ -243,7 +256,7 @@ pub(crate) fn line(frames: f64) {
         return;
     }
     tracing::info!(
-        "indirect executions per frame: {all:.0}, {joins:.0} could join the one before them in one execution \
+        "indirect executions per frame: {all:.0}, {joins:.0} could reuse the binding of the one before them \
          (VICTORY_INDIRECT_MERGE=1 joins them: now {}), {joined:.0} joined; of the others {first:.0} first on their \
          list, {between:.0} after a title call that records, {counted:.0} with a count buffer or more records (theirs \
          or the one's before), {alone:.0} kept alone, {differs:.0} of another kind or pipeline, {clamped:.0} clamped \

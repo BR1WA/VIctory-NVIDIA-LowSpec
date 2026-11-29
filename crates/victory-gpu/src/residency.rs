@@ -112,11 +112,30 @@ fn next_pressure(was: bool, physical: u64, total_physical: u64, commit: u64, tot
     let clear_phys = (total_physical * 28 / 100).clamp(5 * GIB, 12 * GIB);
     let enter_commit = (total_commit * 15 / 100).clamp(4 * GIB, 10 * GIB);
     let clear_commit = (total_commit * 22 / 100).clamp(6 * GIB, 14 * GIB);
+    // On Windows with a large pagefile, low free physical RAM with abundant
+    // free OS commit (>= 25% of total commit and >= 12 GiB) is normal OS
+    // caching — treating it as pressure causes premature eviction of live
+    // memory windows / scratch chunks and GPU page faults (0x887A0005/0007).
+    let ample_commit = commit >= 12 * GIB && u128::from(commit) * 100 >= u128::from(total_commit) * 25;
     if was {
-        physical < clear_phys || commit < clear_commit
+        (!ample_commit && physical < clear_phys) || commit < clear_commit
     } else {
-        physical <= enter_phys || commit <= enter_commit
+        (!ample_commit && physical <= enter_phys) || commit <= enter_commit
     }
+}
+
+pub(crate) fn available_commit() -> Option<u64> {
+    let bytes = AVAILABLE_COMMIT.load(Ordering::Relaxed);
+    (bytes != u64::MAX).then_some(bytes)
+}
+
+/// True when OS commit has ample headroom (>= 12 GiB and >= 20% of total
+/// commit) to safely retain freed windows, staging buffers, and scratch chunks
+/// (`keep_freed`) without risking commit exhaustion.
+pub(crate) fn commit_headroom_ok() -> bool {
+    let avail = AVAILABLE_COMMIT.load(Ordering::Relaxed);
+    let total = TOTAL_COMMIT.load(Ordering::Relaxed);
+    avail != u64::MAX && total > 0 && avail >= 12 * GIB && u128::from(avail) * 100 >= u128::from(total) * 20
 }
 
 /// Called by the once-per-second submission sweep. A failed sample keeps the last good state.
@@ -207,7 +226,8 @@ mod tests {
         let total_phys = 16 * GIB;
         let total_commit = 40 * GIB;
         assert!(next_pressure(false, 12 * GIB, total_phys, 5 * GIB, total_commit));
-        assert!(next_pressure(false, 3 * GIB, total_phys, 16 * GIB, total_commit));
+        assert!(next_pressure(false, 3 * GIB, total_phys, 9 * GIB, total_commit));
+        assert!(!next_pressure(false, 3 * GIB, total_phys, 24 * GIB, 64 * GIB));
         assert!(next_pressure(true, 4 * GIB, total_phys, 10 * GIB, total_commit));
         assert!(next_pressure(true, 6 * GIB, total_phys, 7 * GIB, total_commit));
         assert!(!next_pressure(true, 6 * GIB, total_phys, 10 * GIB, total_commit));

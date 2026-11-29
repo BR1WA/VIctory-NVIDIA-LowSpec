@@ -58,7 +58,12 @@ pub(crate) struct Shadow {
     /// shaders write (`pending`), each at its offset in the copy: what the
     /// GPU wrote differs. Room for the whole copy; only those ranges' bytes
     /// are set (and read).
-    before: Mutex<Option<Vec<u8>>>,
+    /// The copy's bytes before the submission ran, for the ranges its
+    /// shaders may write. Dense (`Vec<u8>`) for `<= 256 KiB` buffers, or
+    /// sparse VA-aligned `256 KiB` slabs (`< 508 KiB` VirtualAlloc cliff)
+    /// for larger buffers so partial writes avoid multi-megabyte zero-page
+    /// fault storms.
+    before: Mutex<Option<SnapshotPreimage>>,
     /// Held shared while pieces of the copy are landed (`crate::land`), each
     /// its own bytes of it on several threads, and alone while title bytes
     /// go in under shader writes ([`Shadow::merge_under_writes`]), which
@@ -1660,6 +1665,297 @@ fn release_snapshots(gone: Vec<Vec<u8>>, release: Option<&mut crate::host::relea
     }
 }
 
+/// Snapshot preimage granularity for > 256 KiB buffers (`4 * PIECE = 256 KiB`,
+/// strictly below the 508 KiB Windows Heap VirtualAlloc cliff). Because `PIECE`
+/// divides `SNAPSHOT_SLAB`, no 64 KiB compare/land piece ever crosses a slab boundary.
+const SNAPSHOT_SLAB: usize = 4 * PIECE;
+const PRESSURED_SLAB_BYTES: usize = 64 << 20;
+
+static SLAB_POOL: Mutex<SlabPool> = Mutex::new(SlabPool { slabs: Vec::new(), used: 0 });
+static SLAB_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3]; // allocated, pool hits, saved bytes estimate
+
+struct SlabPool {
+    slabs: Vec<Vec<u8>>,
+    used: u64,
+}
+
+fn slab_pool_limit() -> usize {
+    if crate::residency::critical_commit() {
+        return 0;
+    }
+    let bytes = if crate::residency::pressured() {
+        snapshots_kept_bytes().min(PRESSURED_SLAB_BYTES)
+    } else {
+        snapshots_kept_bytes().min(256 << 20)
+    };
+    bytes / SNAPSHOT_SLAB
+}
+
+fn pooled_slab() -> Vec<u8> {
+    let cached = {
+        let mut pool = SLAB_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        pool.used = crate::host::moment();
+        pool.slabs.pop()
+    };
+    if let Some(slab) = cached {
+        SLAB_STATS[1].fetch_add(1, Ordering::Relaxed);
+        return slab;
+    }
+    SLAB_STATS[0].fetch_add(1, Ordering::Relaxed);
+    vec![0u8; SNAPSHOT_SLAB]
+}
+
+fn give_back_slabs(slabs: Vec<Vec<u8>>, release: Option<&mut crate::host::release::Batch>) {
+    if slabs.is_empty() {
+        return;
+    }
+    let limit = slab_pool_limit();
+    let gone = {
+        let mut pool = SLAB_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        pool.used = crate::host::moment();
+        let mut gone = Vec::new();
+        for mut slab in slabs {
+            if slab.capacity() >= SNAPSHOT_SLAB && pool.slabs.len() < limit {
+                if slab.len() != SNAPSHOT_SLAB {
+                    slab.resize(SNAPSHOT_SLAB, 0);
+                }
+                pool.slabs.push(slab);
+            } else {
+                gone.push(slab);
+            }
+        }
+        gone
+    };
+    release_snapshots(gone, release);
+}
+
+enum SnapshotPreimage {
+    Dense(Vec<u8>),
+    Sparse(SparseSnapshot),
+}
+
+struct SparseSnapshot {
+    base: usize,
+    base_slab: usize,
+    slabs: Vec<Option<Vec<u8>>>,
+}
+
+impl SparseSnapshot {
+    fn new(base: usize, total: usize) -> Self {
+        let base_slab = base / SNAPSHOT_SLAB;
+        let last_slab = if total == 0 { base_slab } else { (base + total - 1) / SNAPSHOT_SLAB };
+        SparseSnapshot {
+            base,
+            base_slab,
+            slabs: vec![None; last_slab - base_slab + 1],
+        }
+    }
+
+    fn slot_bounds(&self, slot: usize, from: usize, to: usize) -> (usize, usize, usize) {
+        let slab_va_start = (self.base_slab + slot) * SNAPSHOT_SLAB;
+        let slab_va_end = slab_va_start + SNAPSHOT_SLAB;
+        let va_from = self.base + from;
+        let va_to = self.base + to;
+        let seg_va_from = va_from.max(slab_va_start);
+        let seg_va_to = va_to.min(slab_va_end);
+        let seg_shadow_from = seg_va_from - self.base;
+        let in_slab = seg_va_from - slab_va_start;
+        (seg_shadow_from, in_slab, seg_va_to - seg_va_from)
+    }
+
+    fn ensure_segments(&mut self, from: usize, to: usize, mut f: impl FnMut(usize, *mut u8, usize)) {
+        if from >= to {
+            return;
+        }
+        let s_a = (self.base + from) / SNAPSHOT_SLAB - self.base_slab;
+        let s_b = (self.base + to - 1) / SNAPSHOT_SLAB - self.base_slab;
+        for slot in s_a..=s_b {
+            let (seg_from, in_slab, seg_len) = self.slot_bounds(slot, from, to);
+            let slab = self.slabs[slot].get_or_insert_with(pooled_slab);
+            // SAFETY: `in_slab + seg_len <= SNAPSHOT_SLAB == slab.len()`.
+            let dst_ptr = unsafe { slab.as_mut_ptr().add(in_slab) };
+            f(seg_from, dst_ptr, seg_len);
+        }
+    }
+
+    fn piece_runs(&self, data: usize, from: usize, to: usize, which: usize, out: &mut Vec<PieceScan>) {
+        if from >= to {
+            return;
+        }
+        let s_a = (self.base + from) / SNAPSHOT_SLAB - self.base_slab;
+        let s_b = (self.base + to - 1) / SNAPSHOT_SLAB - self.base_slab;
+        for slot in s_a..=s_b {
+            let Some(slab) = self.slabs[slot].as_ref() else {
+                continue;
+            };
+            let (seg_from, in_slab, seg_len) = self.slot_bounds(slot, from, to);
+            // SAFETY: `in_slab < SNAPSHOT_SLAB == slab.len()`.
+            let ptr = unsafe { slab.as_ptr().add(in_slab) } as usize;
+            out.push(PieceScan {
+                data,
+                before: ptr,
+                before_from: seg_from,
+                start: self.base,
+                from: seg_from,
+                to: seg_from + seg_len,
+                which,
+            });
+        }
+    }
+
+    fn piece_slice(&self, at: usize, n: usize) -> Option<&[u8]> {
+        if n == 0 {
+            return Some(&[]);
+        }
+        let va = self.base + at;
+        let slot = va / SNAPSHOT_SLAB - self.base_slab;
+        let in_slab = va % SNAPSHOT_SLAB;
+        debug_assert_eq!(slot, (va + n - 1) / SNAPSHOT_SLAB - self.base_slab);
+        let slab = self.slabs.get(slot)?.as_ref()?;
+        slab.get(in_slab..in_slab + n)
+    }
+
+    fn piece_slice_mut_ptr(&mut self, at: usize, n: usize) -> Option<*mut u8> {
+        if n == 0 {
+            return None;
+        }
+        let va = self.base + at;
+        let slot = va / SNAPSHOT_SLAB - self.base_slab;
+        let in_slab = va % SNAPSHOT_SLAB;
+        debug_assert_eq!(slot, (va + n - 1) / SNAPSHOT_SLAB - self.base_slab);
+        let slab = self.slabs.get_mut(slot)?.as_mut()?;
+        slab.get_mut(in_slab..in_slab + n).map(|s| s.as_mut_ptr())
+    }
+
+    fn write_existing(&mut self, from: usize, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let to = from + bytes.len();
+        let s_a = (self.base + from) / SNAPSHOT_SLAB - self.base_slab;
+        let s_b = (self.base + to - 1) / SNAPSHOT_SLAB - self.base_slab;
+        for slot in s_a..=s_b {
+            let (seg_from, in_slab, seg_len) = self.slot_bounds(slot, from, to);
+            let Some(slab) = self.slabs.get_mut(slot).and_then(Option::as_mut) else {
+                continue;
+            };
+            let src_off = seg_from - from;
+            slab[in_slab..in_slab + seg_len].copy_from_slice(&bytes[src_off..src_off + seg_len]);
+        }
+    }
+}
+
+impl SnapshotPreimage {
+    fn new(base: usize, total: usize) -> Self {
+        if total <= SNAPSHOT_SLAB {
+            Self::Dense(pooled(total))
+        } else {
+            Self::Sparse(SparseSnapshot::new(base, total))
+        }
+    }
+
+    fn ensure_segments(&mut self, from: usize, to: usize, mut f: impl FnMut(usize, *mut u8, usize)) {
+        if from >= to {
+            return;
+        }
+        match self {
+            Self::Dense(v) => {
+                debug_assert!(to <= v.capacity());
+                // SAFETY: `pooled` allocates capacity >= `total >= to`.
+                let ptr = unsafe { v.as_mut_ptr().add(from) };
+                f(from, ptr, to - from);
+            }
+            Self::Sparse(sp) => sp.ensure_segments(from, to, f),
+        }
+    }
+
+    fn copy_range(&mut self, data: *const u8, from: usize, to: usize) {
+        self.ensure_segments(from, to, |seg_from, dst_ptr, seg_len| {
+            // SAFETY: valid shadow mapping `[seg_from..seg_from+seg_len)` and disjoint snapshot destination.
+            unsafe { copy_wide(data.add(seg_from), dst_ptr, seg_len) };
+        });
+    }
+
+    fn piece_runs(&self, start: usize, data: usize, from: usize, to: usize, which: usize, out: &mut Vec<PieceScan>) {
+        if from >= to {
+            return;
+        }
+        match self {
+            Self::Dense(v) => {
+                debug_assert!(to <= v.capacity());
+                // SAFETY: `from < v.capacity()`.
+                let ptr = unsafe { v.as_ptr().add(from) } as usize;
+                out.push(PieceScan {
+                    data,
+                    before: ptr,
+                    before_from: from,
+                    start,
+                    from,
+                    to,
+                    which,
+                });
+            }
+            Self::Sparse(sp) => sp.piece_runs(data, from, to, which, out),
+        }
+    }
+
+    fn piece_slice(&self, at: usize, n: usize) -> Option<&[u8]> {
+        match self {
+            Self::Dense(v) => {
+                debug_assert!(at + n <= v.capacity());
+                // SAFETY: `writing` populated declared pieces up to `at + n`.
+                Some(unsafe { std::slice::from_raw_parts(v.as_ptr().add(at), n) })
+            }
+            Self::Sparse(sp) => sp.piece_slice(at, n),
+        }
+    }
+
+    fn piece_slice_mut_ptr(&mut self, at: usize, n: usize) -> Option<*mut u8> {
+        match self {
+            Self::Dense(v) => {
+                debug_assert!(at + n <= v.capacity());
+                // SAFETY: `at < total <= v.capacity()`.
+                Some(unsafe { v.as_mut_ptr().add(at) })
+            }
+            Self::Sparse(sp) => sp.piece_slice_mut_ptr(at, n),
+        }
+    }
+
+    fn write_existing(&mut self, from: usize, bytes: &[u8]) {
+        match self {
+            Self::Dense(v) => {
+                debug_assert!(from + bytes.len() <= v.capacity());
+                // SAFETY: `from + bytes.len() <= v.capacity()`.
+                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), v.as_mut_ptr().add(from), bytes.len()) };
+            }
+            Self::Sparse(sp) => sp.write_existing(from, bytes),
+        }
+    }
+
+    fn differing(&self, start: usize, data: usize, from: usize, to: usize) -> Vec<(usize, usize)> {
+        let mut runs = Vec::new();
+        self.piece_runs(start, data, from, to, 0, &mut runs);
+        if to.saturating_sub(from) < (16 << 20) {
+            let mut found = Vec::new();
+            for scan in runs {
+                scan_piece_run(&scan, scan.from, scan.to, &mut found);
+            }
+            return found;
+        }
+        find_pieces_segments(runs, 1).into_iter().next().unwrap_or_default()
+    }
+}
+
+fn give_back_preimage(pre: SnapshotPreimage, release: Option<&mut crate::host::release::Batch>) {
+    match pre {
+        SnapshotPreimage::Dense(v) => give_back(v, release),
+        SnapshotPreimage::Sparse(sp) => {
+            let slabs: Vec<Vec<u8>> = sp.slabs.into_iter().flatten().collect();
+            give_back_slabs(slabs, release);
+        }
+    }
+}
+
 fn give_back(v: Vec<u8>, release: Option<&mut crate::host::release::Batch>) {
     let (most, kept_bytes) = (snapshots_kept(), snapshots_kept_bytes());
     let gone = {
@@ -1715,20 +2011,36 @@ fn retain_small_snapshots(pool: &mut Vec<Vec<u8>>, most: usize, mut bytes: usize
 pub(crate) fn trim_snapshots() {
     let idle_ms = crate::host::ram_idle_ms(crate::residency::headroom());
     let (most, bytes) = (snapshots_kept(), snapshots_kept_bytes().min(PRESSURED_SNAPSHOT_BYTES));
-    let gone = {
+    let slabs_gone = {
+        let limit = slab_pool_limit();
+        let mut sp = SLAB_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if sp.slabs.is_empty() {
+            Vec::new()
+        } else if crate::host::long_ago(sp.used, idle_ms, 4) || limit == 0 {
+            std::mem::take(&mut sp.slabs)
+        } else if sp.slabs.len() > limit {
+            sp.slabs.split_off(limit)
+        } else {
+            Vec::new()
+        }
+    };
+    let mut gone = {
         let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
         // Evaluate idleness under the same lock that updates the timestamp.
         if pool.buffers.is_empty() {
-            return;
-        }
-        if crate::host::long_ago(pool.used, idle_ms, 4) {
+            Vec::new()
+        } else if crate::host::long_ago(pool.used, idle_ms, 4) {
             std::mem::take(&mut pool.buffers)
         } else if crate::residency::pressured() {
             retain_small_snapshots(&mut pool.buffers, most, bytes)
         } else {
-            return;
+            Vec::new()
         }
     };
+    gone.extend(slabs_gone);
+    if gone.is_empty() {
+        return;
+    }
     if crate::residency::critical_commit() {
         drop(gone);
     } else {
@@ -1837,6 +2149,7 @@ fn last_difference(a: &[u8], b: &[u8]) -> Option<usize> {
 /// Cut backwards to a piece boundary inside the span being scanned. The
 /// first cut of a span that does not start on a piece is the span's start:
 /// subtracting its offset into the piece would run below it (and wrap).
+#[cfg_attr(not(test), allow(dead_code))]
 fn scan_boundary(start: usize, from: usize, at: usize) -> usize {
     at.saturating_sub((start + at) % PIECE).max(from)
 }
@@ -2185,38 +2498,84 @@ fn copy_jobs(copies: Vec<(usize, usize, usize)>) -> Vec<Job> {
     jobs
 }
 
+#[derive(Clone, Copy)]
+struct PieceScan {
+    data: usize,
+    before: usize,
+    before_from: usize,
+    start: usize,
+    from: usize,
+    to: usize,
+    which: usize,
+}
+
+fn scan_piece_run(scan: &PieceScan, a: usize, b: usize, pieces: &mut Vec<(usize, usize)>) {
+    let mut at = a;
+    while at < b {
+        let n = (PIECE - (scan.start + at) % PIECE).min(b - at);
+        // SAFETY: inside the copy's mapping and the slab/dense snapshot segment covering
+        // `[scan.before_from .. scan.to)`. Nothing writes either while a submission's
+        // results are compared.
+        let (now, old) = unsafe {
+            (
+                std::slice::from_raw_parts((scan.data + at) as *const u8, n),
+                std::slice::from_raw_parts((scan.before + (at - scan.before_from)) as *const u8, n),
+            )
+        };
+        if now != old {
+            pieces.push((at, n));
+        }
+        at += n;
+    }
+}
+
 /// With [`wide_back`]: for each of `work` (a copy not in the card's memory
 /// and a range `[address, end)` its shaders may have written, declared and
 /// not yet done), the 64 KiB pieces that differ from the snapshot, as
 /// [`Shadow::copy_back_with`] takes them; found on several threads.
 pub(crate) fn find_all(work: &[(Arc<Shadow>, usize, usize)]) -> Vec<Vec<(usize, usize)>> {
-    let scans = work
-        .iter()
-        .map(|(shadow, address, end)| {
-            let (from, to) = shadow.inside(*address, end.saturating_sub(*address));
-            // The snapshot's memory stays until the range is done with
-            // (`copy_back_done`), which comes after this.
-            match shadow.before.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                Some(before) => (shadow.data as usize, before.as_ptr() as usize, shadow.start as usize, from, to),
-                None => (0, 0, 0, 0, 0),
-            }
-        })
-        .collect();
-    find_pieces(scans)
+    let mut scans = Vec::with_capacity(work.len());
+    for (which, (shadow, address, end)) in work.iter().enumerate() {
+        let (from, to) = shadow.inside(*address, end.saturating_sub(*address));
+        // The snapshot's memory stays until the range is done with
+        // (`copy_back_done`), which comes after this.
+        if let Some(before) = shadow.before.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            before.piece_runs(shadow.start as usize, shadow.data as usize, from, to, which, &mut scans);
+        }
+    }
+    find_pieces_segments(scans, work.len())
 }
 
 /// For each of `scans` (where a copy's bytes are, where its snapshot's
 /// are, the title address the copy starts at, offsets from and to): the
 /// 64 KiB pieces (cut at multiples of 64 KiB of title memory, as
-/// [`Shadow::differing`] cuts them) of `[from, to)` whose bytes differ, as
+/// [`SnapshotPreimage::differing`] cuts them) of `[from, to)` whose bytes differ, as
 /// (offset, bytes) in order. On several threads ([`wide`]), in pieces of
 /// work of about [`WIDE_JOB`] bytes that hold whole pieces.
+#[cfg_attr(not(test), allow(dead_code))]
 fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usize, usize)>> {
-    // What a job finds: (which scan, its place among that scan's jobs, the
-    // pieces).
-    type Found = Vec<(usize, usize, Vec<(usize, usize)>)>;
-    // A job's part of a scan: the scan, then which and place.
-    type Part = (usize, usize, usize, usize, usize, usize, usize);
+    let count = scans.len();
+    let segs: Vec<PieceScan> = scans
+        .into_iter()
+        .enumerate()
+        .map(|(which, (data, before, start, from, to))| PieceScan {
+            data,
+            before,
+            before_from: 0,
+            start,
+            from,
+            to,
+            which,
+        })
+        .collect();
+    find_pieces_segments(segs, count)
+}
+
+fn find_pieces_segments(scans: Vec<PieceScan>, count: usize) -> Vec<Vec<(usize, usize)>> {
+    // What a job finds: (output entry index, segment order, chunk place, pieces).
+    type Found = Vec<(usize, usize, usize, Vec<(usize, usize)>)>;
+    // A job's part of a scan: (PieceScan, seg_idx, place, chunk_a, chunk_b).
+    type Part = (PieceScan, usize, usize, usize, usize);
     let found: Arc<Mutex<Found>> = Arc::default();
     let mut jobs: Vec<Job> = Vec::new();
     let mut group: Vec<Part> = Vec::new();
@@ -2229,45 +2588,27 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usiz
         let found = found.clone();
         jobs.push(Box::new(move || {
             let mut mine: Found = Vec::with_capacity(group.len());
-            for (data, before, start, from, to, which, place) in group {
+            for (scan, seg_idx, place, a, b) in group {
                 let mut pieces = Vec::new();
-                let mut at = from;
-                while at < to {
-                    let n = (PIECE - (start + at) % PIECE).min(to - at);
-                    // SAFETY: inside the copy's mapping and its snapshot
-                    // (which holds the copy's bytes at the copy's offsets);
-                    // nothing writes either while a submission's results
-                    // are compared.
-                    let (now, old) = unsafe {
-                        (
-                            std::slice::from_raw_parts((data + at) as *const u8, n),
-                            std::slice::from_raw_parts((before + at) as *const u8, n),
-                        )
-                    };
-                    if now != old {
-                        pieces.push((at, n));
-                    }
-                    at += n;
-                }
-                mine.push((which, place, pieces));
+                scan_piece_run(&scan, a, b, &mut pieces);
+                mine.push((scan.which, seg_idx, place, pieces));
             }
             found.lock().unwrap_or_else(|e| e.into_inner()).extend(mine);
         }));
     };
-    let count = scans.len();
-    for (which, (data, before, start, from, to)) in scans.into_iter().enumerate() {
-        let (mut at, mut place) = (from, 0);
-        while at < to {
+    for (seg_idx, scan) in scans.into_iter().enumerate() {
+        let (mut at, mut place) = (scan.from, 0);
+        while at < scan.to {
             // Cut where pieces end, so that every job sees whole pieces.
             let room = (WIDE_JOB - bytes).max(PIECE);
-            let mut next = (at + room).min(to);
-            if next < to {
-                next -= (start + next) % PIECE;
+            let mut next = (at + room).min(scan.to);
+            if next < scan.to {
+                next -= (scan.start + next) % PIECE;
                 if next <= at {
-                    next = (at + PIECE - (start + at) % PIECE).min(to);
+                    next = (at + PIECE - (scan.start + at) % PIECE).min(scan.to);
                 }
             }
-            group.push((data, before, start, at, next, which, place));
+            group.push((scan, seg_idx, place, at, next));
             bytes += next - at;
             place += 1;
             at = next;
@@ -2280,9 +2621,9 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usiz
     flush(&mut group, &mut jobs);
     wide(jobs);
     let mut found = std::mem::take(&mut *found.lock().unwrap_or_else(|e| e.into_inner()));
-    found.sort_unstable_by_key(|f| (f.0, f.1));
+    found.sort_unstable_by_key(|f| (f.0, f.1, f.2));
     let mut out = vec![Vec::new(); count];
-    for (which, _, pieces) in found {
+    for (which, _, _, pieces) in found {
         out[which].extend(pieces);
     }
     out
@@ -3994,7 +4335,7 @@ impl Shadow {
         BACK_CLASS[usize::from(!self.window)].fetch_add(taken as u64, Ordering::Relaxed);
         let total = self.len as usize;
         let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
-        let snapshot = before.get_or_insert_with(|| pooled(total));
+        let snapshot = before.get_or_insert_with(|| SnapshotPreimage::new(self.start as usize, total));
         if keeps() {
             // Piece by piece, and only the pieces not known current. A
             // piece the part holds whole is current from now on; of a
@@ -4017,10 +4358,12 @@ impl Shadow {
                     let (lo, hi) = self.piece(piece);
                     let whole = from <= lo && hi <= to;
                     let (lo, hi) = (lo.max(from), hi.min(to));
-                    // SAFETY: as below; `hi <= total`.
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(self.data.add(lo), snapshot.as_mut_ptr().add(lo), hi - lo);
-                    }
+                    snapshot.ensure_segments(lo, hi, |seg_from, dst_ptr, seg_len| {
+                        // SAFETY: as below; `seg_from + seg_len <= total`.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(self.data.add(seg_from), dst_ptr, seg_len);
+                        }
+                    });
                     kept.0[piece] = whole;
                 }
             }
@@ -4033,17 +4376,19 @@ impl Shadow {
             // then. The snapshot's memory stays where it is until the
             // range is done with (`copy_back_done`).
             let mut snaps = SNAPS.lock().unwrap_or_else(|e| e.into_inner());
-            let (data, snapshot) = (self.data as usize, snapshot.as_mut_ptr() as usize);
-            snaps.extend(parts.into_iter().filter(|&(from, to)| from < to).map(|(from, to)| (data + from, snapshot + from, to - from)));
+            let data = self.data as usize;
+            for (from, to) in parts {
+                if from < to {
+                    snapshot.ensure_segments(from, to, |seg_from, dst_ptr, seg_len| {
+                        snaps.push((data + seg_from, dst_ptr as usize, seg_len));
+                    });
+                }
+            }
             return;
         }
         for (from, to) in parts {
             if from < to {
-                // SAFETY: the copy's mapping and the snapshot's allocation
-                // (`pooled`) both hold `total` bytes, and `to <= total`.
-                unsafe {
-                    copy_wide(self.data.add(from), snapshot.as_mut_ptr().add(from), to - from);
-                }
+                snapshot.copy_range(self.data, from, to);
             }
         }
     }
@@ -4076,9 +4421,6 @@ impl Shadow {
         if let Some(before) = &*snapshot
             && from < to
         {
-            // SAFETY: `writing` set the snapshot's bytes of every declared
-            // range, at the copy's offsets.
-            let before = unsafe { std::slice::from_raw_parts(before.as_ptr().add(from), to - from) };
             // By 64 KiB piece: the copy compared with its bytes before the
             // submission (on several threads: gigabytes a frame, bound by
             // memory speed), title memory read only where the GPU wrote.
@@ -4086,7 +4428,7 @@ impl Shadow {
             let scanning = std::time::Instant::now();
             let differing = match found {
                 Some(found) => found,
-                None => self.differing(from, to, before),
+                None => before.differing(start, self.data as usize, from, to),
             };
             #[cfg(feature = "diagnostics")]
             let syncing = {
@@ -4105,10 +4447,12 @@ impl Shadow {
             // work for small ranges.
             let (mut title, mut mask, mut runs) = (Vec::new(), Vec::new(), Vec::new());
             for (at, n) in differing {
+                let Some(old) = before.piece_slice(at, n) else {
+                    continue;
+                };
                 // SAFETY: inside the mapping; only the submitting thread
                 // writes it.
                 let host = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), n) };
-                let old = &before[at - from..at - from + n];
                 let read = |first: usize, title: &mut [u8]| crate::host::read_into((start + at + first) as *const u8, title);
                 let Some((first, n)) = back_piece(host, old, &mut title, &mut mask, &mut runs, read) else {
                     continue;
@@ -4183,11 +4527,12 @@ impl Shadow {
             std::ptr::copy_nonoverlapping(self.data.add(at), now.as_mut_ptr(), n);
             now.set_len(n);
         }
-        // SAFETY: the snapshot's allocation holds the copy's length
-        // (`writing`), and these offsets are in a range declared and not
-        // done with, whose bytes it holds; nothing else touches them
-        // without the lock held here.
-        let held = unsafe { std::slice::from_raw_parts_mut(before.as_mut_ptr().add(at), n) };
+        let Some(held_ptr) = before.piece_slice_mut_ptr(at, n) else {
+            return 0;
+        };
+        // SAFETY: the snapshot slab/buffer covers `[at, at + n)` in a declared
+        // 64 KiB piece; nothing else touches these bytes with `snapshot` locked.
+        let held = unsafe { std::slice::from_raw_parts_mut(held_ptr, n) };
         let Some(first) = first_difference(now, held) else {
             return 0;
         };
@@ -4206,58 +4551,6 @@ impl Shadow {
             return 0;
         }
         put_changed(start + at, &was, title)
-    }
-
-    /// The 64 KiB pieces (cut at multiples of 64 KiB of title memory) of
-    /// `[from, to)` of the copy that differ from `before` (the bytes from
-    /// `from` on), as (offset, bytes) in order; compared on several threads
-    /// when the range is big.
-    fn differing(&self, from: usize, to: usize, before: &[u8]) -> Vec<(usize, usize)> {
-        let (start, data) = (self.start as usize, self.data as usize);
-        let scan = |a: usize, b: usize| -> Vec<(usize, usize)> {
-            let mut found = Vec::new();
-            let mut at = a;
-            while at < b {
-                let n = (PIECE - (start + at) % PIECE).min(b - at);
-                // SAFETY: inside the mapping, which nothing writes while a
-                // submission's results are compared.
-                let host = unsafe { std::slice::from_raw_parts((data + at) as *const u8, n) };
-                if host != &before[at - from..at - from + n] {
-                    found.push((at, n));
-                }
-                at += n;
-            }
-            found
-        };
-        const PER_THREAD: usize = 16 << 20;
-        let threads = ((to - from) / PER_THREAD).clamp(1, 8);
-        if threads == 1 {
-            return scan(from, to);
-        }
-        // Cut on piece boundaries, so that every thread sees whole pieces.
-        let cut = |i: usize| {
-            if i == threads {
-                return to;
-            }
-            let at = from + (to - from) / threads * i;
-            scan_boundary(start, from, at)
-        };
-        let scan = &scan;
-        std::thread::scope(|s| {
-            let parts: Vec<_> = (0..threads)
-                .map(|i| {
-                    let (a, b) = (cut(i), cut(i + 1));
-                    s.spawn(move || scan(a, b))
-                })
-                .collect();
-            parts
-                .into_iter()
-                .flat_map(|part| match part.join() {
-                    Ok(found) => found,
-                    Err(panic) => std::panic::resume_unwind(panic),
-                })
-                .collect()
-        })
     }
 
     /// After [`Shadow::copy_back`] of a submission's ranges: every submitted
@@ -4315,7 +4608,7 @@ impl Shadow {
             kept.0.clear();
         }
         if let Some(bytes) = self.before.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            give_back(bytes, release);
+            give_back_preimage(bytes, release);
         }
     }
 
@@ -4471,15 +4764,37 @@ impl Shadow {
             // bytes for the title's.
             let merging = self.merging.write().unwrap_or_else(|e| e.into_inner());
             let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
-            let held = if self.card.is_some() {
-                self.data as usize
+            let page_of = |i: usize| -> (usize, usize) { ((stale[i] * PAGE).max(a), ((stale[i] + 1) * PAGE).min(e)) };
+            let ptrs: Vec<usize> = if self.card.is_some() {
+                stale
+                    .iter()
+                    .enumerate()
+                    .map(|(i, _)| {
+                        let (lo, _) = page_of(i);
+                        // SAFETY: `lo >= start` inside this shadow mapping.
+                        unsafe { self.data.add(lo - start) as usize }
+                    })
+                    .collect()
             } else {
-                before.as_mut().map_or(0, |snapshot| snapshot.as_mut_ptr() as usize)
+                let Some(snapshot) = before.as_mut() else {
+                    note_stale(3);
+                    return true;
+                };
+                let mut out = Vec::with_capacity(stale.len());
+                for i in 0..stale.len() {
+                    let (lo, hi) = page_of(i);
+                    if lo < hi {
+                        let Some(ptr) = snapshot.piece_slice_mut_ptr(lo - start, hi - lo) else {
+                            note_stale(3);
+                            return true;
+                        };
+                        out.push(ptr as usize);
+                    } else {
+                        out.push(0);
+                    }
+                }
+                out
             };
-            if held == 0 {
-                note_stale(3);
-                return true;
-            }
             // A page's part in the range, compared and put in: the runs it
             // changed; none for a page that is not there (left as it is, and
             // looked at again next time) or that had too many.
@@ -4487,15 +4802,13 @@ impl Shadow {
             let left = std::sync::atomic::AtomicI64::new(*runs_left as i64);
             let over = std::sync::atomic::AtomicBool::new(false);
             let done: Vec<Mutex<Done>> = stale.iter().map(|_| Mutex::new(None)).collect();
-            let page_of = |i: usize| -> (usize, usize) { ((stale[i] * PAGE).max(a), ((stale[i] + 1) * PAGE).min(e)) };
             let one = |i: usize| {
                 let (lo, hi) = page_of(i);
                 if lo < hi && !over.load(Ordering::Relaxed) {
-                    // SAFETY: the reference holds the copy's bytes at the
-                    // copy's offsets, and these are in a declared range; the
-                    // locks held above keep out what else writes them, and
-                    // no two pages are the same.
-                    let runs = unsafe { self.merge_page_under_writes(lo, hi - lo, held as *mut u8, &left) };
+                    // SAFETY: `ptrs[i]` points directly to `[lo - start .. hi - start)`
+                    // inside either `self.data` or the snapshot slab/buffer; the locks
+                    // held above keep out other writers, and stale pages are disjoint.
+                    let runs = unsafe { self.merge_page_under_writes(lo, hi - lo, ptrs[i] as *mut u8, &left) };
                     match runs {
                         Ok(runs) => *done[i].lock().unwrap_or_else(|e| e.into_inner()) = runs,
                         Err(()) => over.store(true, Ordering::Relaxed),
@@ -4568,8 +4881,8 @@ impl Shadow {
             }
             MERGED[0].fetch_add(1, Ordering::Relaxed);
             let at = lo - self.start as usize;
-            // SAFETY: the caller's.
-            let held = unsafe { std::slice::from_raw_parts_mut(held.add(at), n) };
+            // SAFETY: caller passes pointer to `[lo - start .. lo - start + n)`.
+            let held = unsafe { std::slice::from_raw_parts_mut(held, n) };
             if self.card.is_some() {
                 // Whole words go up as pairs, all of them in one
                 // dispatch: only what is a copy of its own counts.
@@ -5140,8 +5453,7 @@ impl Shadow {
             // refresh writes; the lock keeps the landing out.
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.data.add(from), bytes.len()) };
         } else if let Some(snapshot) = self.before.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            // SAFETY: the snapshot's allocation holds the copy's length.
-            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), snapshot.as_mut_ptr().add(from), bytes.len()) };
+            snapshot.write_existing(from, bytes);
         }
         self.changed(from, to);
     }
@@ -5509,17 +5821,21 @@ impl Shadow {
         crate::land::spent(crate::land::stat::LOCK, waiting);
         // The snapshot's memory stays where it is until the range is done
         // with (`copy_back_done`), which comes after this.
-        let Some(held) = self.before.lock().unwrap_or_else(|e| e.into_inner()).as_mut().map(Vec::as_mut_ptr) else {
+        let Some(held) = self
+            .before
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+            .and_then(|s| s.piece_slice_mut_ptr(at, n))
+        else {
             return 0;
         };
         // SAFETY: inside the copy's mapping (checked above), which only the
-        // card writes there, and inside the snapshot's allocation, which
-        // holds the copy's length (`writing`): these offsets are in a range
-        // declared and not done with, whose bytes it holds, and the lock
-        // keeps out what else writes them. Title memory that is not there
-        // is looked at again when the next flight that declared the range
-        // lands.
-        unsafe { crate::land::piece(self.start as usize + at, self.data.add(at), held.add(at), &[(0, n)], false, notes, self) }
+        // card writes there, and inside the snapshot slab/buffer holding
+        // offsets `[at, at + n)` within a single 64 KiB piece; these offsets
+        // are in a range declared and not done with, and `held` stays valid
+        // until `copy_back_done`.
+        unsafe { crate::land::piece(self.start as usize + at, self.data.add(at), held, &[(0, n)], false, notes, self) }
     }
 
     /// What shaders wrote in 64 KiB block `block` (of title memory) of this
@@ -6788,7 +7104,7 @@ mod release_path_tests {
             flights.declare(range, 2);
         }
         let oversized = vec![0xA5u8; 2 << 20];
-        *shadow.before.lock().unwrap() = Some(oversized);
+        *shadow.before.lock().unwrap() = Some(SnapshotPreimage::Dense(oversized));
 
         let mut batch = crate::host::release::Batch::default();
         if super::relay() {
@@ -7269,5 +7585,184 @@ void main(uint3 tid : SV_DispatchThreadID, uint g : SV_GroupIndex, uint3 gid : S
         );
         assert!(ro_ms < l0_ms, "expected CardRo ({ro_ms:.2} ms) < L0 ({l0_ms:.2} ms)");
         unregister(0xC001_0004, start);
+    }
+}
+
+#[cfg(test)]
+mod snapshot_slab_tests {
+    use super::*;
+
+    #[test]
+    fn sparse_snapshot_differential_oracle_matches_dense_across_ops() {
+        const BASE: usize = 0x7000_1234;
+        const LEN: usize = (6 << 20) + 7777;
+        let mut live = vec![0u8; LEN];
+        for (i, b) in live.iter_mut().enumerate() {
+            *b = ((i * 131 + 7) & 0xFF) as u8;
+        }
+        let mut ref_before = vec![0u8; LEN];
+        let mut declared: Vec<(usize, usize)> = Vec::new();
+        let mut sparse = SnapshotPreimage::new(BASE, LEN);
+        assert!(matches!(sparse, SnapshotPreimage::Sparse(_)));
+
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = || -> usize {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 16) as usize
+        };
+
+        for step in 0..300 {
+            let a = next() % (LEN - 1);
+            let span = (next() % (128 << 10)).max(1).min(LEN - a);
+            let b = a + span;
+            let parts = snapshot_parts((a, b), &declared, |r| r);
+            declared.push((a, b));
+            for (pa, pb) in parts {
+                ref_before[pa..pb].copy_from_slice(&live[pa..pb]);
+                sparse.copy_range(live.as_ptr(), pa, pb);
+            }
+
+            // Mutate live bytes & test placed_copy updates both sparse and dense oracle.
+            for _ in 0..4 {
+                let m = a + (next() % span);
+                live[m] ^= ((step + 1) & 0xFF).max(1) as u8;
+            }
+            if step % 15 == 0 {
+                let p_off = next() % (LEN - 128);
+                let patch: Vec<u8> = (0..128).map(|k| ((step + k) & 0xFF) as u8).collect();
+                ref_before[p_off..p_off + 128].copy_from_slice(&patch);
+                sparse.write_existing(p_off, &patch);
+            }
+
+            // Verify differing pieces match ref_before piece-by-piece inside declared ranges.
+            let check_a = a;
+            let check_b = b;
+            let mut want = Vec::new();
+            let mut at = check_a;
+            while at < check_b {
+                let n = (PIECE - (BASE + at) % PIECE).min(check_b - at);
+                if live[at..at + n] != ref_before[at..at + n] {
+                    want.push((at, n));
+                }
+                at += n;
+            }
+            let got = sparse.differing(BASE, live.as_ptr() as usize, check_a, check_b);
+            assert_eq!(got, want, "mismatch in differing() at step {step} range ({check_a}..{check_b})");
+
+            // Verify find_pieces_segments (multithreaded scan path) matches single-scan differing.
+            let mut segs = Vec::new();
+            sparse.piece_runs(BASE, live.as_ptr() as usize, check_a, check_b, 0, &mut segs);
+            let wide_got = find_pieces_segments(segs, 1).into_iter().next().unwrap_or_default();
+            assert_eq!(wide_got, want, "mismatch in find_pieces_segments() at step {step}");
+
+            // Verify piece_slice and piece_slice_mut_ptr match reference byte-for-byte.
+            for &(pw_at, pw_n) in &want {
+                assert_eq!(
+                    sparse.piece_slice(pw_at, pw_n),
+                    Some(&ref_before[pw_at..pw_at + pw_n]),
+                    "piece_slice mismatch"
+                );
+                let ptr = sparse.piece_slice_mut_ptr(pw_at, pw_n).expect("mut ptr present");
+                // SAFETY: `pw_n` lies inside the single piece returned.
+                let mut_slice = unsafe { std::slice::from_raw_parts_mut(ptr, pw_n) };
+                assert_eq!(mut_slice, &ref_before[pw_at..pw_at + pw_n]);
+            }
+        }
+        give_back_preimage(sparse, None);
+    }
+
+    #[test]
+    fn sparse_snapshot_reduces_footprint_and_recycles_slabs() {
+        const LEN: usize = 64 << 20;
+        let backing = vec![0x3Cu8; LEN];
+        let shadow = Shadow::unbacked(0x8000_0000, backing.as_ptr() as *mut u8, LEN as u64, false);
+
+        // Warm SLAB_POOL cleanly before measuring hits.
+        let warm = vec![vec![0u8; SNAPSHOT_SLAB]; 16];
+        give_back_slabs(warm, None);
+        let stats_before = SLAB_STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect::<Vec<_>>();
+
+        // Declare 8 sparse 64 KiB writes spaced 8 MiB apart inside a 64 MiB buffer.
+        for i in 0..8 {
+            shadow.writing(0x8000_0000 + i * (8 << 20), PIECE);
+        }
+        take_snapshots();
+        let allocated_slabs = {
+            let guard = shadow.before.lock().unwrap();
+            match guard.as_ref().unwrap() {
+                SnapshotPreimage::Sparse(sp) => sp.slabs.iter().filter(|s| s.is_some()).count(),
+                SnapshotPreimage::Dense(_) => panic!("expected SparseSnapshot for 64 MiB"),
+            }
+        };
+        assert_eq!(allocated_slabs, 8, "only 8 x 256 KiB slabs (2 MiB) should back 64 MiB sparse shadow");
+        let hits_delta = SLAB_STATS[1].load(Ordering::Relaxed) - stats_before[1];
+        assert!(hits_delta >= 8, "expected slab reuse from SLAB_POOL, hits_delta={hits_delta}");
+
+        // Compare clean & retire into slab pool via copy_back_done_releasing.
+        let mut batch = crate::host::release::Batch::default();
+        let ranges: Vec<(usize, usize)> = (0..8)
+            .map(|i| (0x8000_0000 + i * (8 << 20), 0x8000_0000 + i * (8 << 20) + PIECE))
+            .collect();
+        shadow.copy_back_done_releasing(&ranges, &mut batch);
+        batch.dispatch();
+        assert!(shadow.before.lock().unwrap().is_none());
+    }
+
+    #[test]
+    #[ignore = "synthetic 240 MiB sparse vs full-buffer snapshot benchmark"]
+    fn bench_sparse_slab_vs_dense_240mb_pressure() {
+        const ROUNDS: usize = 8;
+        const BUF_LEN: usize = 16 << 20;
+        const BUF_COUNT: usize = 15; // 15 x 16 MiB = 240 MiB virtual shadow span
+        const WRITE_LEN: usize = 128 << 10; // 128 KiB active slice per buffer -> 1.9 MiB live vs 240 MiB dense
+        let data = vec![0x5Au8; BUF_LEN];
+
+        // Dense baseline: allocate full BUF_LEN per buffer with no large-pool retention (pressured 32 MiB).
+        let t_dense = std::time::Instant::now();
+        let mut dense_bytes = 0usize;
+        for _ in 0..ROUNDS {
+            let mut snaps: Vec<Vec<u8>> = (0..BUF_COUNT).map(|_| Vec::with_capacity(BUF_LEN)).collect();
+            for s in &mut snaps {
+                // SAFETY: `s.capacity() == BUF_LEN >= WRITE_LEN`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(data.as_ptr(), s.as_mut_ptr(), WRITE_LEN);
+                }
+                dense_bytes += s.capacity();
+            }
+            drop(snaps);
+        }
+        let d_dense = t_dense.elapsed();
+
+        // Warm 64 MiB pressured slab pool.
+        let warm = vec![vec![0u8; SNAPSHOT_SLAB]; 128];
+        give_back_slabs(warm, None);
+        let t_sparse = std::time::Instant::now();
+        let mut sparse_bytes = 0usize;
+        for _ in 0..ROUNDS {
+            let mut snaps: Vec<SnapshotPreimage> = (0..BUF_COUNT)
+                .map(|b| {
+                    let mut p = SnapshotPreimage::new(0x9000_0000 + b * BUF_LEN, BUF_LEN);
+                    p.copy_range(data.as_ptr(), 0, WRITE_LEN);
+                    if let SnapshotPreimage::Sparse(sp) = &p {
+                        sparse_bytes += sp.slabs.iter().filter(|s| s.is_some()).count() * SNAPSHOT_SLAB;
+                    }
+                    p
+                })
+                .collect();
+            for p in snaps.drain(..) {
+                give_back_preimage(p, None);
+            }
+        }
+        let d_sparse = t_sparse.elapsed();
+        eprintln!(
+            "240 MiB sparse-slice snapshot benchmark ({ROUNDS} rounds): \
+             dense = {:.2} ms ({} MiB alloc), sparse slabs = {:.2} ms ({} MiB slabs)",
+            d_dense.as_secs_f64() * 1000.0,
+            dense_bytes >> 20,
+            d_sparse.as_secs_f64() * 1000.0,
+            sparse_bytes >> 20,
+        );
+        assert!(sparse_bytes < dense_bytes / 10);
+        assert!(d_sparse < d_dense);
     }
 }

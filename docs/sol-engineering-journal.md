@@ -91,10 +91,33 @@ Checked `Dipuuu111/VIctory-NVIDIA-Lite` (`14dc9b0`), `trustno1-coder/VIctory-NVI
 
 ---
 
+---
+
+## Entry 5 — Priority 2 Completed: Sparse 256 KiB Slab Snapshot Preimages & Parallel `ask_once_all` (2026-11-29)
+
+- **Root Cause**:
+  1. `Shadow::before` previously allocated a full `pooled(self.len)` buffer (`1..174 MiB`) even when only sparse ranges (`4..256 KiB`) were declared via `gpu_writes`. Under `residency::pressured()` (`PRESSURED_SNAPSHOT_BYTES = 32 MiB`), returning >200 MiB/frame to the kernel caused synchronous/faulty `VirtualAlloc` + 2.3M zero-page fault storms (~53 ms/frame in `BR-overnight-03`).
+  2. `watch::ask_once` queried non-overlapping write-watched regions sequentially (`ask_ahead` + `ask_rest`), acquiring `Asking::hold_all()` twice.
+- **Implementation**:
+  - `crates/victory-gpu/src/shadow.rs`: Replaced `Shadow::before: Mutex<Option<Vec<u8>>>` with `SnapshotPreimage`:
+    - `Dense(Vec<u8>)` for shadows `<= 256 KiB`.
+    - `Sparse(SparseSnapshot)` with VA-aligned `SNAPSHOT_SLAB = 256 KiB` (`4 * PIECE`, strictly below Windows' 508 KiB `VirtualAlloc` cliff) for larger shadows, allocating only slabs intersecting `snapshot_parts`. Because `PIECE` (64 KiB) divides `SNAPSHOT_SLAB`, no compare/land piece ever crosses a slab boundary.
+    - Added warm `SLAB_POOL` (up to `64 MiB` under `pressured()`, `0` on `critical_commit()`, `snapshots_kept_bytes().min(256 MiB)` otherwise) with excess slabs retired off the relay wakeup critical path via `release::Batch`.
+    - Updated `writing`, `take_snapshots` (`SNAPS`), `find_all` (`find_pieces_segments`), `copy_back_with`, `copy_back_done_into`, `placed_copy`, `relay_merge`, `land_back`, `merge_under_writes`, and `trim_snapshots`.
+  - `crates/victory-gpu/src/watch.rs`: Ported `ask_once_all` (`VICTORY_ASK_ONCE_ALL`, default on; adapted from Wtry/trustno1 #1925 via `101Leafy efe9013e`, GPL-3.0) with `1cea0cf4`'s `PROTECTED.any`, `published`, `note_hot`, `ASK_ONCE_KEPT`, and overlap-coalesced runs fanned across `land::each_under`.
+- **Verification (`target/sol-work`)**:
+  - `shadow::snapshot_slab_tests::sparse_snapshot_differential_oracle_matches_dense_across_ops`: 300 randomized mixed range/sub-range/`placed_copy`/`find_pieces_segments`/`differing`/`piece_slice`/`piece_slice_mut_ptr` operations matched dense byte-for-byte.
+  - `shadow::snapshot_slab_tests::sparse_snapshot_reduces_footprint_and_recycles_slabs`: 8 sparse 64 KiB writes across 64 MiB shadow allocated only 8x256 KiB slabs (`2 MiB` vs `64 MiB`) with verified `SLAB_POOL` hit reuse.
+  - `bench_sparse_slab_vs_dense_240mb_pressure`: **dense `7.33 ms` (`1920 MiB` alloc) -> sparse slabs `0.85 ms` (`30 MiB` slabs)** (**64x smaller allocation footprint, 8.6x faster**).
+  - Full `shadow::*` suite (`45 passed, 0 failed, 5 ignored` in `3.65 s`) + `watch::many_askers_tests::ask_once_all_detects_writes_across_disjoint_ranges` passed.
+
+---
+
 ## Dynamic Prioritized Backlog
 1. **[Done]** Priority 5: Off-critical-path dead snapshot release (`6853 us -> 5 us` synthetic wake path).
 2. **[Done]** Sibling `relay_pc_writes` O(1) index (`1ce4f08d`).
 3. **[Done]** Priority 6: `TextureQueue` 285x speedup + `CopiedState` 56.8x speedup + alias-aware `Batch::title_written_at`.
 4. **[Done]** Priority 1: `CardRo` lazy read-only VRAM promotion (`80.11x` on 8 MiB RTX 3070 compute reads, coherent write demotion + heap rebind).
-5. **[In Progress — Step 6]** Priority 2: Narrowing over-wide `s.left(a)` ranges at verified producers + offset-slab snapshot preimages (`before` slabs) + `efe9013e` / `2419fb13` upload/watch audit.
-6. **[Step 7]** Priorities 3 & 4 + Priority 7 + Upstream ports (`VICTORY_AMBIENT_LEAN`, indirect bounds, `card_steps` / bounded relay ring) + Timeline/Replay + Locked release & diag builds.
+5. **[Done]** Priority 2: Sparse `256 KiB` slab `SnapshotPreimage` (64x smaller sparse footprint, <508 KiB VirtualAlloc avoidance) + parallel `ask_once_all` (`efe9013e`).
+6. **[In Progress — Step 7]** Priorities 3 & 4 (`VICTORY_CARD_STEPS` default-on audit + `execute_sync_internal` async relay wait `2419fb13` + bounded relay ring check).
+7. **[Step 8]** Priority 7 & upstream GPU wins (`VICTORY_AMBIENT_LEAN` `f6e5f7d4`, `75c2076c` indirect bounds, `05d1c564` wave64 fallback, `614607de` `VICTORY_SECTION_MB`, `4ffb47bb` upfront depth twins, `6d800893` section heap) + Timeline/Replay + Locked release & diag builds + push `sol/core-impl`.

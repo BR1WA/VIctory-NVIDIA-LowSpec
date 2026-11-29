@@ -574,6 +574,10 @@ pub(crate) fn once() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_ASK_ONCE").is_none_or(|v| v != "0"))
 }
 
+fn ask_once_all_enabled() -> bool {
+    crate::toggled!("VICTORY_ASK_ONCE_ALL")
+}
+
 /// With [`once`]: asks about `ranges` (everything a submission's lists
 /// refresh) as [`ask_ahead`] does, and lets that asking stand until
 /// [`ask_once_end`].
@@ -581,9 +585,89 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     if !once() {
         return;
     }
+    if ask_once_all_enabled() {
+        ask_once_all(ranges);
+        return;
+    }
     ask_once_end();
     ask_ahead(ranges);
     ask_rest(ranges);
+}
+
+/// Parallel `ask_once` over disjoint page runs (`VICTORY_ASK_ONCE_ALL`; adapted
+/// from Wtry/trustno1 #1925 via 101Leafy efe9013e, GPL-3.0). Runs kernel
+/// `GetWriteWatch` across worker threads while preserving `PROTECTED`,
+/// `published`, `hot`, and `ASK_ONCE_KEPT` invariants.
+fn ask_once_all(ranges: &[(usize, usize)]) {
+    ask_once_end();
+    let mut pieces: Vec<(usize, usize)> = ranges
+        .iter()
+        .filter(|r| r.0 < r.1 && !published(r.0, r.1))
+        .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
+        .filter(|&(first, last)| !(light() && PROTECTED.any(first, last)))
+        .collect();
+    if pieces.is_empty() {
+        return;
+    }
+    pieces.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(pieces.len());
+    for (first, last) in pieces {
+        match merged.last_mut() {
+            Some((_, prev_last)) if first <= *prev_last => *prev_last = (*prev_last).max(last),
+            _ => merged.push((first, last)),
+        }
+    }
+    let pieces = merged;
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0;
+    while i < pieces.len() {
+        let first = pieces[i].0;
+        let mut last = pieces[i].1;
+        let mut k = i + 1;
+        while k < pieces.len()
+            && pieces[k].0 <= last + AHEAD_GAP
+            && last.max(pieces[k].1) - first <= AHEAD_MAX
+        {
+            last = last.max(pieces[k].1);
+            k += 1;
+        }
+        runs.push((i, k));
+        i = k;
+    }
+    if runs.is_empty() {
+        return;
+    }
+    let _all = Asking::hold_all();
+    let (mut asked, mut written) = (Vec::new(), Vec::new());
+    if runs.len() >= 2 {
+        let found: Vec<Mutex<(Vec<(usize, usize)>, Vec<(usize, u16)>)>> =
+            runs.iter().map(|_| Mutex::default()).collect();
+        crate::land::each_under(runs.len(), &|n| {
+            let (lo, hi) = runs[n];
+            let mut here = found[n].lock().unwrap_or_else(|e| e.into_inner());
+            let (a, w) = &mut *here;
+            ask_run_any(&pieces[lo..hi], a, w);
+        });
+        for one in found {
+            let (a, w) = one.into_inner().unwrap_or_else(|e| e.into_inner());
+            asked.extend(a);
+            written.extend(w);
+        }
+    } else {
+        ask_run_any(&pieces, &mut asked, &mut written);
+    }
+    Journal::order_ahead(&mut asked);
+    note_hot(&written);
+    let mut j = journal_mut();
+    let now = next_asking();
+    j.ahead_asked = now;
+    for (page, parts) in written {
+        j.note(page, parts, now);
+    }
+    let kept = !asked.is_empty();
+    j.kept = kept;
+    ASK_ONCE_KEPT.store(kept, std::sync::atomic::Ordering::Release);
+    j.ahead = asked;
 }
 
 /// [`ask_once`] after its [`ask_ahead`]: what that left to `writes`, and the
@@ -708,6 +792,24 @@ fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: 
     let (a, b) = pieces.split_at(pieces.len() / 2);
     ask_run(a, asked, written);
     ask_run(b, asked, written);
+}
+
+fn ask_run_any(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: &mut Vec<(usize, u16)>) {
+    let Some(&(first, _)) = pieces.first() else {
+        return;
+    };
+    let last = pieces.iter().map(|p| p.1).max().unwrap_or(first);
+    if let Some(pages) = kernel_written(first, last) {
+        written.extend(pages);
+        asked.push((first, last));
+        return;
+    }
+    if pieces.len() < 2 {
+        return;
+    }
+    let (a, b) = pieces.split_at(pieces.len() / 2);
+    ask_run_any(a, asked, written);
+    ask_run_any(b, asked, written);
 }
 
 /// What [`writes`] would say of `[start, end)` from the journal alone, if
@@ -5369,5 +5471,45 @@ mod many_askers_tests {
         BITS.clear_all(0, usize::MAX);
         assert!(!BITS.any(0, 1 << 31));
         assert!(!BITS.swap_on(70) && BITS.swap_on(70) && BITS.all(70, 71));
+    }
+
+    #[test]
+    fn ask_once_all_detects_writes_across_disjoint_ranges() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        // Three well-separated (>8 MiB gap) write-watched regions plus an unwatched range.
+        let mut regs = Vec::new();
+        let mut raw_ptrs = Vec::new();
+        for _ in 0..3 {
+            // Reserve with extra padding so regions exceed AHEAD_GAP if close, forcing multi-run fanout.
+            // SAFETY: standalone test allocations freed below.
+            let p = unsafe { VirtualAlloc(std::ptr::null(), 16 * PAGE, MEM_RESERVE | MEM_COMMIT | 0x20_0000, PAGE_READWRITE) };
+            assert!(!p.is_null());
+            raw_ptrs.push(p);
+            regs.push(p as usize);
+        }
+        let ranges: Vec<(usize, usize)> = regs.iter().map(|&r| (r, r + 4 * PAGE)).collect();
+        // Reset initial commit dirty bits cleanly via ask_once_all.
+        super::ask_once_all(&ranges);
+        super::ask_once_end();
+
+        // Touch page 2 of region 0 and page 1 of region 2 (leaving region 1 untouched).
+        // SAFETY: committed writable test allocations.
+        unsafe {
+            ((regs[0] + 2 * PAGE) as *mut u8).write_volatile(0x11);
+            ((regs[2] + PAGE) as *mut u8).write_volatile(0x22);
+        }
+        super::ask_once_all(&ranges);
+        let (_, w0) = super::asked(regs[0], regs[0] + 4 * PAGE).expect("region 0 covered ahead");
+        let (_, w1) = super::asked(regs[1], regs[1] + 4 * PAGE).expect("region 1 covered ahead");
+        let (_, w2) = super::asked(regs[2], regs[2] + 4 * PAGE).expect("region 2 covered ahead");
+        assert!(w0.iter().any(|&(p, _)| p == regs[0] / PAGE + 2));
+        assert!(w1.is_empty());
+        assert!(w2.iter().any(|&(p, _)| p == regs[2] / PAGE + 1));
+        super::ask_once_end();
+
+        for p in raw_ptrs {
+            // SAFETY: matches VirtualAlloc above.
+            unsafe { VirtualFree(p, 0, MEM_RELEASE) };
+        }
     }
 }

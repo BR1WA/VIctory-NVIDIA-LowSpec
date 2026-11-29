@@ -416,6 +416,12 @@ pub(crate) fn keep_freed() -> bool {
 /// when free physical RAM is low. Never returns less than 2,000 ms.
 /// With plenty of it five minutes ([`keep_freed`]).
 pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
+    if crate::residency::shared_vram_critical() {
+        return 500;
+    }
+    if crate::residency::shared_vram_pressured() {
+        return 1_000;
+    }
     let effective = match (avail_phys, crate::residency::headroom()) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
@@ -475,7 +481,8 @@ fn sweep() {
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = now_ms();
     let last = LAST.load(Ordering::Relaxed);
-    if now < last + 1000
+    let interval = if crate::residency::shared_vram_pressured() { 250 } else { 1000 };
+    if now < last + interval
         || LAST
             .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
             .is_err()
@@ -485,12 +492,14 @@ fn sweep() {
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     crate::residency::refresh();
-    if crate::residency::pressured() {
+    let video_memory = host().and_then(|h| h.video_memory());
+    crate::residency::update_video_memory(video_memory);
+    if crate::residency::pressured() || crate::residency::shared_vram_pressured() {
         trim_spare_chunks();
         trim_preludes();
         crate::residency::trim_working_set_if_low_phys();
     }
-    crate::pool::room(host().and_then(|h| h.video_memory()));
+    crate::pool::room(video_memory);
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();

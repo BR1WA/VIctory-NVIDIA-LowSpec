@@ -54,9 +54,9 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         pool.reclaim(tick, limit, true);
     }
     if let Ok(mut pool) = STAGING.try_lock() {
-        let staging_limit = if crate::residency::critical_commit() {
+        let staging_limit = if crate::residency::critical_commit() || crate::residency::shared_vram_critical() {
             0
-        } else if pressure {
+        } else if pressure || crate::residency::shared_vram_pressured() {
             1
         } else {
             limit.min(STAGING_KEPT)
@@ -67,7 +67,18 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
 
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
     match memory {
-        Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
+        Some([_, _, shared_budget, shared_used])
+            if shared_budget > 0 && u128::from(shared_used) * 100 >= u128::from(shared_budget) * 86 =>
+        {
+            0
+        }
+        Some([budget, used, shared_budget, shared_used])
+            if keep
+                && u128::from(used) * 100 < u128::from(budget) * 85
+                && (shared_budget == 0 || u128::from(shared_used) * 100 < u128::from(shared_budget) * 80) =>
+        {
+            SPARE_KEPT
+        }
         _ => SPARE,
     }
 }

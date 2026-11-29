@@ -1930,9 +1930,14 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         // (`crate::shadow::card_room_kept`) and for the render targets a
         // world makes in its first frame ([`targets_room_kept`]) counts as
         // used.
-        Some([budget, used, ..]) => {
-            used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
-                < room_line(budget)
+        Some([budget, used, shared_budget, shared_used]) => {
+            let shared_ok = shared_budget == 0
+                || u128::from(shared_used) * 100 < u128::from(shared_budget) * 85;
+            shared_ok
+                && used.saturating_sub(crate::pool::texture_room())
+                    + crate::shadow::card_room_kept()
+                    + targets_room_kept()
+                    < room_line(budget)
         }
         None => filled < WITHOUT_BUDGET,
     }
@@ -2378,11 +2383,23 @@ pub(crate) fn let_go_idle() {
     let keep = *KEEP
         .get_or_init(|| !matches!(std::env::var("VICTORY_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
     let (idle_ms, most) = match memory {
-        Some([budget, used, ..]) if keep => {
+        Some([budget, used, shared_budget, shared_used]) if keep => {
             let used = used.saturating_sub(crate::pool::texture_room())
                 + crate::shadow::card_room_kept()
                 + targets_room_kept();
-            crate::host::vram_keep_below(budget, used, room_line(budget))
+            let (mut idle, mut most) = crate::host::vram_keep_below(budget, used, room_line(budget));
+            if shared_budget > 0 && u128::from(shared_used) * 100 >= u128::from(shared_budget) * 80 {
+                let target = (u128::from(shared_budget) * 74 / 100) as u64;
+                let shared_over = shared_used.saturating_sub(target);
+                let shared_idle = if u128::from(shared_used) * 100 >= u128::from(shared_budget) * 86 {
+                    500
+                } else {
+                    1_000
+                };
+                idle = idle.min(shared_idle);
+                most = most.max(shared_over);
+            }
+            (idle, most)
         }
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
     };

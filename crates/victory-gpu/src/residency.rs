@@ -7,6 +7,8 @@ const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
 static PRESSURED: AtomicBool = AtomicBool::new(false);
 static HEADROOM: AtomicU64 = AtomicU64::new(u64::MAX);
+static SHARED_VRAM_PRESSURED: AtomicBool = AtomicBool::new(false);
+static SHARED_VRAM_CRITICAL: AtomicBool = AtomicBool::new(false);
 
 fn memory_status() -> Option<MEMORYSTATUSEX> {
     // SAFETY: the API initializes the fields of a correctly sized structure.
@@ -79,11 +81,15 @@ fn has_growth_reserve(commit: u64, total_commit: u64, bake: bool) -> bool {
     commit >= floor
 }
 
-/// Leave commit for game allocations and submissions already in flight while
-/// still letting bindless textures and one-shot material bakes upload.
+/// Leave commit and WDDM shared GPU memory for game allocations and submissions
+/// already in flight while still letting bindless textures and one-shot material
+/// bakes upload.
 pub(crate) fn admit_texture_pass(bake: bool) -> bool {
     let now = crate::host::coarse_ms();
     if now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) {
+        return false;
+    }
+    if !bake && shared_vram_critical() {
         return false;
     }
     let (avail, total) = sample_commit_pair(now);
@@ -96,6 +102,9 @@ pub(crate) fn admit_texture_pass(bake: bool) -> bool {
 pub(crate) fn allow_staging_growth(bake: bool) -> bool {
     let now = crate::host::coarse_ms();
     if now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) {
+        return false;
+    }
+    if !bake && shared_vram_pressured() {
         return false;
     }
     let (avail, total) = sample_commit_pair(now);
@@ -196,6 +205,51 @@ pub(crate) fn pressured() -> bool {
     PRESSURED.load(Ordering::Relaxed)
 }
 
+fn next_shared_vram_state(was_pressured: bool, shared_budget: u64, shared_used: u64) -> (bool, bool) {
+    if shared_budget == 0 {
+        return (false, false);
+    }
+    let lhs = u128::from(shared_used) * 100;
+    let b = u128::from(shared_budget);
+    let pressured = if was_pressured { lhs >= b * 70 } else { lhs >= b * 78 };
+    let critical = lhs >= b * 86;
+    (pressured, critical)
+}
+
+/// Tracks Windows WDDM Shared GPU Memory (`DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL`),
+/// which Windows caps at ~50% of physical RAM independently of pagefile size.
+pub(crate) fn update_video_memory(memory: Option<[u64; 4]>) {
+    let Some([_, _, shared_budget, shared_used]) = memory else { return };
+    let was = SHARED_VRAM_PRESSURED.load(Ordering::Relaxed);
+    let (pressured, critical) = next_shared_vram_state(was, shared_budget, shared_used);
+    SHARED_VRAM_CRITICAL.store(critical, Ordering::Relaxed);
+    if pressured != was {
+        SHARED_VRAM_PRESSURED.store(pressured, Ordering::Relaxed);
+        if pressured {
+            tracing::warn!(
+                shared_vram_used_mib = shared_used >> 20,
+                shared_vram_budget_mib = shared_budget >> 20,
+                critical,
+                "WDDM shared GPU memory pressure: throttling upload growth and sweeping idle buffers"
+            );
+        } else {
+            tracing::info!(
+                shared_vram_used_mib = shared_used >> 20,
+                shared_vram_budget_mib = shared_budget >> 20,
+                "WDDM shared GPU memory pressure cleared"
+            );
+        }
+    }
+}
+
+pub(crate) fn shared_vram_pressured() -> bool {
+    SHARED_VRAM_PRESSURED.load(Ordering::Relaxed)
+}
+
+pub(crate) fn shared_vram_critical() -> bool {
+    SHARED_VRAM_CRITICAL.load(Ordering::Relaxed)
+}
+
 /// True when OS commit headroom is critically low (< 7% of total commit, min
 /// 2 GiB) or an allocation just failed with `E_OUTOFMEMORY`, requiring
 /// emergency throttling.
@@ -262,5 +316,15 @@ mod tests {
         assert_eq!(prefetch_limit(512 << 20, true, false, false, 0), 64 << 20);
         assert_eq!(prefetch_limit(512 << 20, true, true, false, 0), 16 << 20);
         assert_eq!(prefetch_limit(192 << 20, false, false, false, 0), 192 << 20);
+    }
+
+    #[test]
+    fn shared_vram_pressure_uses_percentage_hysteresis() {
+        let budget = 100 * MIB;
+        assert_eq!(next_shared_vram_state(false, budget, 75 * MIB), (false, false));
+        assert_eq!(next_shared_vram_state(false, budget, 78 * MIB), (true, false));
+        assert_eq!(next_shared_vram_state(true, budget, 72 * MIB), (true, false));
+        assert_eq!(next_shared_vram_state(true, budget, 69 * MIB), (false, false));
+        assert_eq!(next_shared_vram_state(true, budget, 86 * MIB), (true, true));
     }
 }

@@ -3265,7 +3265,8 @@ impl HostHeap {
         frame: u64,
         cutoff: u64,
     ) -> Vec<(u32, usize, bool, bool)> {
-        self.kept
+        let mut out: Vec<(u32, usize, bool, bool)> = self
+            .kept
             .iter()
             .enumerate()
             .filter_map(|(i, slot)| {
@@ -3280,7 +3281,38 @@ impl HostHeap {
                     (i, raw, ok, seen_since(self.tabled_stamp(i), cutoff, frame))
                 })
             })
-            .collect()
+            .collect();
+        // Dynamic slots live in `self.dynamic_kept` blocks rather than `self.kept`.
+        // Any host texture still referenced by a live dynamic slot belongs to a list
+        // not yet reset and is NOT safe (`ok = false`) for `slot_evict` to drop.
+        for (block_idx, block_mutex) in self.dynamic_kept.iter().enumerate() {
+            let base = block_idx * KEEP_BLOCK;
+            let block_len = KEEP_BLOCK.min((self.dynamic as usize).saturating_sub(base));
+            if block_len == 0 {
+                continue;
+            }
+            let any_kept = (0..block_len).any(|offset| {
+                let slot_idx = self.count as usize + base + offset;
+                self.slot_state
+                    .get(slot_idx)
+                    .is_some_and(|s| (s.load(std::sync::atomic::Ordering::Relaxed) & SLOT_HAS_KEPT) != 0)
+            });
+            if !any_kept {
+                continue;
+            }
+            let block = block_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            for (offset, entry) in block[..block_len].iter().enumerate() {
+                let Some(resource) = entry.as_ref() else {
+                    continue;
+                };
+                let raw = windows::core::Interface::as_raw(resource) as usize;
+                if raws.contains(&raw) {
+                    let i = self.count + (base + offset) as u32;
+                    out.push((i, raw, false, seen_since(self.tabled_stamp(i), cutoff, frame)));
+                }
+            }
+        }
+        out
     }
 
     /// Title slot `index` goes back to null at once, its host copy about to

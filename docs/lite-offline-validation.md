@@ -26,3 +26,16 @@ The combined validation used the same Rust sources as this branch. Windows relea
 | `emit::valu_tests::v_permlane16_and_x16_read_the_lanes_their_selectors_pick` | Hardware PSO refused |
 | `emit::valu_tests::whole_wave_f64_sum_and_cvt_f32_f64` | Hardware PSO refused |
 | `emit::waterfall_tests::lanes_load_from_the_buffer_their_nested_arms_chose` | Hardware output missing lanes 8–23 |
+
+## Texture admission diagnostics
+
+The Lite bridge ended with 14,514 due texture slots while its periodic local-budget check still reported room. The diagnostics build counts three reasons directly at the two host-memory admission decisions. It uses the existing texture meter cadence and records rejected checks only. Ordinary releases compile out the counters.
+
+```powershell
+cargo build --locked --profile diag -p victory --features diagnostics
+cargo test --locked -p victory-gpu --features diagnostics residency::tests -- --test-threads=1
+```
+
+Search the runtime log for `texture upload admission checks denied`. Match those timestamps to texture queue age, OS commit headroom, and DXGI shared usage. `pass_shared` counts rejections at the critical shared threshold. `staging_shared` counts blocked staging-growth checks at the earlier pressure threshold. `*_commit` counts failures of the stage's commit reserve. `*_cooldown` counts checks rejected during an allocation cooldown. These counts are per check, so an upload may contribute more than one staging denial. The counters cover these two guards and their first rejection reason. The existing texture telemetry covers local-budget rejections and unmapped data.
+
+Use this build for a separate diagnostic run with matching phase markers. Use the normal release arms for scored frame-time comparisons. The optimized diagnostics build and the default `cargo check` passed. All five residency tests passed with diagnostics enabled. The new regression covers per-stage and per-reason counts and draining between reporting intervals. Gameplay validation of the new log line remains pending.

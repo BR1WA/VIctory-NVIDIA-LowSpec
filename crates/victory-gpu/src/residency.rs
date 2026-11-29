@@ -23,6 +23,50 @@ static AVAILABLE_COMMIT: AtomicU64 = AtomicU64::new(u64::MAX);
 static TOTAL_COMMIT: AtomicU64 = AtomicU64::new(0);
 static RETRY_UPLOAD_AT: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(feature = "diagnostics")]
+enum UploadDenial {
+    AllocationCooldown,
+    SharedBudget,
+    CommitReserve,
+}
+
+#[cfg(feature = "diagnostics")]
+struct UploadDenials([AtomicU64; 3]);
+
+#[cfg(feature = "diagnostics")]
+impl UploadDenials {
+    const fn new() -> Self {
+        Self([const { AtomicU64::new(0) }; 3])
+    }
+
+    fn note(&self, reason: UploadDenial) {
+        self.0[reason as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn take(&self) -> [u64; 3] {
+        self.0.each_ref().map(|n| n.swap(0, Ordering::Relaxed))
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+static PASS_DENIALS: UploadDenials = UploadDenials::new();
+#[cfg(feature = "diagnostics")]
+static STAGING_DENIALS: UploadDenials = UploadDenials::new();
+
+/// Report checks rejected since the last texture meter. A staging request can
+/// reach more than one check, so these counts are not unique uploads.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn log_upload_denials() {
+    let pass @ [pass_cooldown, pass_shared, pass_commit] = PASS_DENIALS.take();
+    let staging @ [staging_cooldown, staging_shared, staging_commit] = STAGING_DENIALS.take();
+    if pass != [0; 3] || staging != [0; 3] {
+        tracing::info!(
+            pass_cooldown, pass_shared, pass_commit, staging_cooldown, staging_shared, staging_commit,
+            "texture upload admission checks denied"
+        );
+    }
+}
+
 pub(crate) fn allocation_error(error: &windows::core::Error) {
     if error.code() == windows::Win32::Foundation::E_OUTOFMEMORY {
         RETRY_UPLOAD_AT.fetch_max(crate::host::coarse_ms().saturating_add(500), Ordering::Relaxed);
@@ -87,13 +131,22 @@ fn has_growth_reserve(commit: u64, total_commit: u64, bake: bool) -> bool {
 pub(crate) fn admit_texture_pass(bake: bool) -> bool {
     let now = crate::host::coarse_ms();
     if now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) {
+        #[cfg(feature = "diagnostics")]
+        PASS_DENIALS.note(UploadDenial::AllocationCooldown);
         return false;
     }
     if !bake && shared_vram_critical() {
+        #[cfg(feature = "diagnostics")]
+        PASS_DENIALS.note(UploadDenial::SharedBudget);
         return false;
     }
     let (avail, total) = sample_commit_pair(now);
-    has_upload_reserve(avail, total, bake)
+    let admitted = has_upload_reserve(avail, total, bake);
+    #[cfg(feature = "diagnostics")]
+    if !admitted {
+        PASS_DENIALS.note(UploadDenial::CommitReserve);
+    }
+    admitted
 }
 
 /// Whether the staging allocator may commit a brand-new OS upload buffer
@@ -102,13 +155,22 @@ pub(crate) fn admit_texture_pass(bake: bool) -> bool {
 pub(crate) fn allow_staging_growth(bake: bool) -> bool {
     let now = crate::host::coarse_ms();
     if now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) {
+        #[cfg(feature = "diagnostics")]
+        STAGING_DENIALS.note(UploadDenial::AllocationCooldown);
         return false;
     }
     if !bake && shared_vram_pressured() {
+        #[cfg(feature = "diagnostics")]
+        STAGING_DENIALS.note(UploadDenial::SharedBudget);
         return false;
     }
     let (avail, total) = sample_commit_pair(now);
-    has_growth_reserve(avail, total, bake)
+    let admitted = has_growth_reserve(avail, total, bake);
+    #[cfg(feature = "diagnostics")]
+    if !admitted {
+        STAGING_DENIALS.note(UploadDenial::CommitReserve);
+    }
+    admitted
 }
 
 pub(crate) fn limited_host_ram() -> bool {
@@ -326,5 +388,20 @@ mod tests {
         assert_eq!(next_shared_vram_state(true, budget, 72 * MIB), (true, false));
         assert_eq!(next_shared_vram_state(true, budget, 69 * MIB), (false, false));
         assert_eq!(next_shared_vram_state(true, budget, 86 * MIB), (true, true));
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn upload_denials_are_counted_per_reason_and_drained_by_the_meter() {
+        let pass = UploadDenials::new();
+        let staging = UploadDenials::new();
+        pass.note(UploadDenial::AllocationCooldown);
+        pass.note(UploadDenial::CommitReserve);
+        staging.note(UploadDenial::SharedBudget);
+        staging.note(UploadDenial::SharedBudget);
+        assert_eq!(pass.take(), [1, 0, 1]);
+        assert_eq!(staging.take(), [0, 2, 0]);
+        assert_eq!(pass.take(), [0; 3]);
+        assert_eq!(staging.take(), [0; 3]);
     }
 }

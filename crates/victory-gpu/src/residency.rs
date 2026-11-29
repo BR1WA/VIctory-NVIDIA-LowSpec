@@ -112,30 +112,49 @@ fn next_pressure(was: bool, physical: u64, total_physical: u64, commit: u64, tot
     let clear_phys = (total_physical * 28 / 100).clamp(5 * GIB, 12 * GIB);
     let enter_commit = (total_commit * 15 / 100).clamp(4 * GIB, 10 * GIB);
     let clear_commit = (total_commit * 22 / 100).clamp(6 * GIB, 14 * GIB);
-    // On Windows with a large pagefile, low free physical RAM with abundant
-    // free OS commit (>= 25% of total commit and >= 12 GiB) is normal OS
-    // caching — treating it as pressure causes premature eviction of live
-    // memory windows / scratch chunks and GPU page faults (0x887A0005/0007).
-    let ample_commit = commit >= 12 * GIB && u128::from(commit) * 100 >= u128::from(total_commit) * 25;
     if was {
-        (!ample_commit && physical < clear_phys) || commit < clear_commit
+        physical < clear_phys || commit < clear_commit
     } else {
-        (!ample_commit && physical <= enter_phys) || commit <= enter_commit
+        physical <= enter_phys || commit <= enter_commit
     }
 }
 
-pub(crate) fn available_commit() -> Option<u64> {
-    let bytes = AVAILABLE_COMMIT.load(Ordering::Relaxed);
-    (bytes != u64::MAX).then_some(bytes)
-}
-
-/// True when OS commit has ample headroom (>= 12 GiB and >= 20% of total
-/// commit) to safely retain freed windows, staging buffers, and scratch chunks
-/// (`keep_freed`) without risking commit exhaustion.
-pub(crate) fn commit_headroom_ok() -> bool {
-    let avail = AVAILABLE_COMMIT.load(Ordering::Relaxed);
-    let total = TOTAL_COMMIT.load(Ordering::Relaxed);
-    avail != u64::MAX && total > 0 && avail >= 12 * GIB && u128::from(avail) * 100 >= u128::from(total) * 20
+/// Proactively move cold process pages to the OS standby list / pagefile when
+/// free physical RAM drops below 15% of total physical RAM (clamped 1.5–4 GiB)
+/// while OS commit still has >= 4 GiB free. Keeps pinned WDDM/D3D12 upload &
+/// shared-buffer allocations from starving on 16 GiB hosts with large pagefiles
+/// without invalidating any GPU virtual addresses. Rate-limited to once / 5 s.
+pub(crate) fn trim_working_set_if_low_phys() {
+    static NEXT_TRIM_MS: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::coarse_ms();
+    let next = NEXT_TRIM_MS.load(Ordering::Relaxed);
+    if now < next {
+        return;
+    }
+    let Some(status) = memory_status() else { return };
+    let low_phys = (status.ullTotalPhys * 15 / 100).clamp(1536 * MIB, 4 * GIB);
+    if status.ullAvailPhys >= low_phys || status.ullAvailPageFile < 4 * GIB {
+        return;
+    }
+    if NEXT_TRIM_MS
+        .compare_exchange(next, now.saturating_add(5_000), Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    use windows_sys::Win32::System::ProcessStatus::K32EmptyWorkingSet;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: trims only the current process's CPU working set (non-destructive;
+    // moves cold pages to standby/pagefile without unmapping any address).
+    let ok = unsafe { K32EmptyWorkingSet(GetCurrentProcess()) } != 0;
+    if ok && let Some(after) = memory_status() {
+        tracing::info!(
+            before_avail_phys_mib = status.ullAvailPhys >> 20,
+            after_avail_phys_mib = after.ullAvailPhys >> 20,
+            avail_commit_mib = after.ullAvailPageFile >> 20,
+            "trimmed process working set to preserve physical RAM for WDDM"
+        );
+    }
 }
 
 /// Called by the once-per-second submission sweep. A failed sample keeps the last good state.
@@ -226,8 +245,7 @@ mod tests {
         let total_phys = 16 * GIB;
         let total_commit = 40 * GIB;
         assert!(next_pressure(false, 12 * GIB, total_phys, 5 * GIB, total_commit));
-        assert!(next_pressure(false, 3 * GIB, total_phys, 9 * GIB, total_commit));
-        assert!(!next_pressure(false, 3 * GIB, total_phys, 24 * GIB, 64 * GIB));
+        assert!(next_pressure(false, 3 * GIB, total_phys, 16 * GIB, total_commit));
         assert!(next_pressure(true, 4 * GIB, total_phys, 10 * GIB, total_commit));
         assert!(next_pressure(true, 6 * GIB, total_phys, 7 * GIB, total_commit));
         assert!(!next_pressure(true, 6 * GIB, total_phys, 10 * GIB, total_commit));

@@ -416,9 +416,6 @@ pub(crate) fn keep_freed() -> bool {
 /// when free physical RAM is low. Never returns less than 2,000 ms.
 /// With plenty of it five minutes ([`keep_freed`]).
 pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
-    if crate::residency::commit_headroom_ok() {
-        return ram_idle_for(crate::residency::available_commit().or(avail_phys), keep_freed());
-    }
     let effective = match (avail_phys, crate::residency::headroom()) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
@@ -491,6 +488,7 @@ fn sweep() {
     if crate::residency::pressured() {
         trim_spare_chunks();
         trim_preludes();
+        crate::residency::trim_working_set_if_low_phys();
     }
     crate::pool::room(host().and_then(|h| h.video_memory()));
     crate::pipeline::trim_library();
@@ -2456,7 +2454,7 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
             let back = if scratch_pool() {
-                let limit = if keep_freed() && (!crate::residency::limited_host_ram() || crate::residency::commit_headroom_ok()) {
+                let limit = if keep_freed() && !crate::residency::limited_host_ram() {
                     SPARE_KEPT
                 } else {
                     SPARE_MOST

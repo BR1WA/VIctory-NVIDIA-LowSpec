@@ -899,6 +899,8 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
                 total_commit_mib = mem_ok.then_some(m.ullTotalPageFile >> 20),
                 vram_used_mib = vram.map(|[_, used, ..]| used >> 20),
                 vram_budget_mib = vram.map(|[budget, ..]| budget >> 20),
+                shared_vram_used_mib = vram.map(|[_, _, _, shared_used]| shared_used >> 20),
+                shared_vram_budget_mib = vram.map(|[_, _, shared_budget, _]| shared_budget >> 20),
                 shadow_span_mib = crate::shadow::live_span_bytes() >> 20,
                 texture_staging_mib = crate::texture::live_staging_bytes() >> 20,
                 spare_scratch_mib = ALIVE[4].load(Ordering::Relaxed) >> 20,
@@ -1550,9 +1552,7 @@ fn allocator_refresh(
         return false;
     };
     let effective_secs = if crate::residency::critical_commit() {
-        secs.min(2)
-    } else if crate::residency::pressured() {
-        secs.min(8)
+        secs.min(10)
     } else {
         secs
     };

@@ -1363,7 +1363,7 @@ mod relay_tests {
     }
 }
 
-/// Snapshot memory kept for reuse (already touched, so no page faults).
+/// Snapshot memory kept for reuse, in descending capacity order.
 static POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 
 /// An empty buffer with room for `n` bytes, from the pool if it has one
@@ -1371,20 +1371,24 @@ static POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 /// for the big heap's, which then got another, until eight of them were
 /// reserved (1.4 GB in run 24).
 fn pooled(n: usize) -> Vec<u8> {
-    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    let most = n.saturating_mul(4).max(1 << 20);
-    let fit = pool
-        .iter()
-        .enumerate()
-        .filter(|(_, v)| v.capacity() >= n && v.capacity() <= most)
-        .min_by_key(|(_, v)| v.capacity())
-        .map(|(i, _)| i);
-    let mut v = match fit {
-        Some(i) => pool.swap_remove(i),
-        None => Vec::with_capacity(n),
+    let cached = {
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        take_snapshot(&mut pool, n)
     };
+    // Allocation can enter the kernel. The relay can return a snapshot while
+    // the submitting thread allocates a missing size.
+    cached.unwrap_or_else(|| Vec::with_capacity(n))
+}
+
+fn take_snapshot(pool: &mut Vec<Vec<u8>>, n: usize) -> Option<Vec<u8>> {
+    let index = pool.partition_point(|v| v.capacity() >= n).checked_sub(1)?;
+    let most = n.saturating_mul(4).max(1 << 20);
+    if pool[index].capacity() > most {
+        return None;
+    }
+    let mut v = pool.remove(index);
     v.clear();
-    v
+    Some(v)
 }
 
 /// How many snapshot buffers are kept (`VICTORY_SNAPSHOT_POOL`; `8`: as
@@ -1421,22 +1425,64 @@ fn snapshots_kept_bytes() -> usize {
 }
 
 fn give_back(v: Vec<u8>) {
-    let kept_bytes = snapshots_kept_bytes();
-    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    pool.push(v);
-    pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
+    let (most, kept_bytes) = (snapshots_kept(), snapshots_kept_bytes());
+    let gone = {
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        keep_snapshot(&mut pool, v, most, kept_bytes)
+    };
+    // Returning the allocations to the kernel can take milliseconds.
+    drop(gone);
+}
+
+fn keep_snapshot(pool: &mut Vec<Vec<u8>>, v: Vec<u8>, most: usize, kept_bytes: usize) -> Vec<Vec<u8>> {
+    let index = pool.partition_point(|held| held.capacity() >= v.capacity());
+    pool.insert(index, v);
     let (mut kept, mut total) = (0, 0usize);
-    for v in pool.iter().take(snapshots_kept()) {
+    for v in pool.iter().take(most) {
         total = total.saturating_add(v.capacity());
         if kept > 0 && total > kept_bytes {
             break;
         }
         kept += 1;
     }
-    // (Given back to the kernel without the lock: milliseconds.)
-    let gone = pool.split_off(kept);
-    drop(pool);
-    drop(gone);
+    pool.split_off(kept)
+}
+
+#[cfg(test)]
+#[test]
+fn snapshot_pool_matches_the_capacity_and_retention_rules() {
+    let mut pool = Vec::new();
+    let mut reference = Vec::<usize>::new();
+    let sizes = [0, 1 << 10, 2 << 10, 16 << 10, 64 << 10, 1 << 20, 2 << 20, 8 << 20];
+    for most in [0, 1, 4, 16] {
+        for kept_bytes in [0, 128 << 10, 4 << 20, 16 << 20] {
+            pool.clear();
+            reference.clear();
+            for step in 0..80 {
+                let mut buffer = Vec::with_capacity(sizes[(step * 5 + step / 7) % sizes.len()]);
+                if buffer.capacity() > 0 {
+                    buffer.push(42);
+                }
+                reference.push(buffer.capacity());
+                reference.sort_unstable_by_key(|&cap| std::cmp::Reverse(cap));
+                let mut total = 0;
+                let kept = reference.iter().take(most).enumerate().take_while(|&(i, &cap)| {
+                    total += cap;
+                    i == 0 || total <= kept_bytes
+                }).count();
+                let gone = keep_snapshot(&mut pool, buffer, most, kept_bytes);
+                assert_eq!(gone.iter().map(Vec::capacity).collect::<Vec<_>>(), reference.split_off(kept));
+
+                let wanted = sizes[(step * 3 + step / 5) % sizes.len()];
+                let expected = reference.iter().rposition(|&cap| wanted <= cap && cap <= (wanted * 4).max(1 << 20))
+                    .map(|i| reference.remove(i));
+                let found = take_snapshot(&mut pool, wanted);
+                assert_eq!(found.as_ref().map(Vec::capacity), expected);
+                assert!(found.is_none_or(|v| v.is_empty()));
+                assert!(pool.iter().map(Vec::capacity).eq(reference.iter().copied()));
+            }
+        }
+    }
 }
 
 const NOT_WATCHED: u8 = 2;

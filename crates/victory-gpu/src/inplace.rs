@@ -306,6 +306,10 @@ static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     whole: Vec::new(),
 });
 
+/// Fast lock-free mirror of `VIEWS.pages_twice` so write invalidation can skip
+/// locking `VIEWS` completely when no section page is aliased across multiple VAs.
+static PAGES_TWICE: AtomicU64 = AtomicU64::new(0);
+
 fn views() -> std::sync::RwLockReadGuard<'static, Views> {
     VIEWS.read().unwrap_or_else(|e| e.into_inner())
 }
@@ -353,6 +357,7 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
             let twice = shown.len() == 2;
             v.pages_twice += usize::from(twice);
         }
+        PAGES_TWICE.store(v.pages_twice as u64, Ordering::Relaxed);
     }
     // This view is writable from now on: a guard over the same bytes at
     // another view must look at them again, and the pages are noted written
@@ -389,6 +394,37 @@ pub(crate) fn views_gone(at: usize, len: usize) {
             }
         }
     }
+    PAGES_TWICE.store(v.pages_twice as u64, Ordering::Relaxed);
+}
+
+/// True if any 64 KiB page overlapping `[start, end)` is mapped at more than
+/// one virtual address (including pages mapped in `> MANY_VIEWS` places).
+pub(crate) fn has_aliases_in(start: usize, end: usize) -> bool {
+    if start >= end || PAGES_TWICE.load(Ordering::Relaxed) == 0 {
+        return false;
+    }
+    let v = views();
+    if v.pages_twice == 0 {
+        return false;
+    }
+    let first = v
+        .views
+        .range(..=start)
+        .next_back()
+        .filter(|(base, view)| *base + view.0 > start)
+        .map(|(base, _)| *base);
+    for (&base, &(bytes, section, offset)) in v.views.range(first.unwrap_or(start)..end) {
+        let from = start.max(base) & !(K64 - 1);
+        for page in (from..end.min(base + bytes)).step_by(K64) {
+            if v.pages
+                .get(&(section, offset + (page - base) as u64))
+                .is_some_and(|shown| shown.len() >= 2)
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// The 64 KiB pages of `[start, end)` that the title shows at other
@@ -1527,5 +1563,29 @@ pub(crate) mod tests {
             views_gone(view as usize, 3 * K64);
             mem::VirtualFree(base as *mut c_void, 0, mem::MEM_RELEASE);
         }
+    }
+
+    #[test]
+    fn has_aliases_in_tracks_multi_mapped_section_views_and_clears_on_unmap() {
+        const S: usize = 0x7777_0000_0001;
+        let va1 = 0x5000_0000_0000usize;
+        let va2 = 0x5000_0100_0000usize;
+        let solo = 0x5000_0200_0000usize;
+        title_memory_section(S, (4 * K64) as u64, false);
+        title_memory_view(va1, 2 * K64, S, 0);
+        assert!(!has_aliases_in(va1, va1 + 2 * K64));
+
+        title_memory_view(va2, K64, S, 0);
+        title_memory_view(solo, K64, S, (3 * K64) as u64);
+        assert!(has_aliases_in(va1, va1 + K64));
+        assert!(has_aliases_in(va2, va2 + 64));
+        assert!(!has_aliases_in(va1 + K64, va1 + 2 * K64));
+        assert!(!has_aliases_in(solo, solo + K64));
+
+        views_gone(va2, K64);
+        assert!(!has_aliases_in(va1, va1 + 2 * K64));
+        views_gone(va1, 2 * K64);
+        views_gone(solo, K64);
+        title_memory_section_gone(S);
     }
 }

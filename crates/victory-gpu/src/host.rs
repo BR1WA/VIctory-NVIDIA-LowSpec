@@ -3138,7 +3138,30 @@ fn flagged_pieces(flags: &[(usize, u32, bool)]) -> Vec<(usize, u32)> {
 
 #[cfg(test)]
 mod relay_tests {
-    use super::{Line, Sent, WHY_READ, blocked_by, flagged_pieces, join_ranges, landable};
+    use super::{Line, Sent, WHY_READ, blocked_by, flagged_pieces, join_ranges, landable, relay_pc_writes};
+
+    #[test]
+    fn relay_groups_by_shadow_identity_before_joining_any_ranges() {
+        use crate::shadow::Shadow;
+        use std::sync::Arc;
+
+        let shadow = |card| Shadow::unbacked(0x10000, std::ptr::null_mut(), 0x1000, card);
+        let a = shadow(false);
+        let b = shadow(false);
+        let card = shadow(true);
+        let declarations = [
+            (b.clone(), vec![(0x10040, 0x10080)]),
+            (card.clone(), vec![(0x10000, 0x10020)]),
+            (a.clone(), vec![(0x10040, 0x10080)]),
+            (b.clone(), vec![(0x10060, 0x10090), (0x10040, 0x10080)]),
+        ];
+        let grouped = relay_pc_writes(declarations.iter());
+        assert_eq!(grouped.len(), 2);
+        assert!(Arc::ptr_eq(&grouped[0].0, &b));
+        assert!(Arc::ptr_eq(&grouped[1].0, &a));
+        assert_eq!(grouped[0].1, [(0x10040, 0x10080), (0x10060, 0x10090), (0x10040, 0x10080)]);
+        assert_eq!(grouped[1].1, [(0x10040, 0x10080)]);
+    }
 
     #[test]
     fn cpu_upload_fills_wait_for_readbacks_and_deferred_values_to_land() {
@@ -4157,6 +4180,21 @@ struct RelayFetch {
     suspects: torn::Suspects,
     /// What earlier fetches brought of flights not landed yet.
     had: crate::land::Had,
+}
+
+/// Groups CPU-visible shadows in their first declaration order. Aliasing
+/// shadows with the same title address can hold different baselines.
+fn relay_pc_writes<'a>(declared: impl Iterator<Item = &'a Declared>) -> Vec<Declared> {
+    let mut back: Vec<Declared> = Vec::new();
+    let mut positions: ByCopy<usize> = ByCopy::default();
+    for (shadow, ranges) in declared.filter(|(shadow, _)| !shadow.carded()) {
+        let index = *positions.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert_with(|| {
+            back.push((shadow.clone(), Vec::new()));
+            back.len() - 1
+        });
+        back[index].1.extend_from_slice(ranges);
+    }
+    back
 }
 
 /// The thread that lands flights ([`relay`]): as soon as the card has run
@@ -5646,15 +5684,7 @@ impl Host {
                 }
                 let plans: Vec<(&CardPlan, u64)> = flights.iter().filter_map(|f| Some((f.card.as_ref()?, f.fence))).collect();
                 // (Each byte once: the ranges are joined.)
-                let mut back: Vec<Declared> = Vec::new();
-                for flight in &flights {
-                    for (shadow, ranges) in flight.back.iter().filter(|(shadow, _)| !shadow.carded()) {
-                        match back.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow)) {
-                            Some((_, all)) => all.extend_from_slice(ranges),
-                            None => back.push((shadow.clone(), ranges.clone())),
-                        }
-                    }
-                }
+                let back = relay_pc_writes(flights.iter().flat_map(|flight| &flight.back));
                 let mut hand_back = relay_hand_back(&back);
                 stage.next("landing: copies in the card's memory");
                 self.relay_card_back(&plans, fetch, &mut || {
@@ -8332,7 +8362,7 @@ impl HostList {
                         copies += 1;
                     }
                     batch.fill();
-                    batch.title_written();
+                    batch.title_written_at(dst, len);
                     // Into a heap's records: the rounds asked for earlier
                     // did not see it (`crate::heap_marks`).
                     if crate::heap_marks::on() && crate::descriptor::in_shader_heap(dst, len) {
@@ -8931,6 +8961,62 @@ mod written_spans_tests {
     }
 
     #[test]
+    fn title_written_at_preserves_disjoint_ahead_and_pending_refreshes() {
+        use super::{Batch, RefreshRanges};
+        use crate::shadow::Shadow;
+        use std::sync::Arc;
+
+        let a = Shadow::unbacked(0x10_0000, std::ptr::null_mut(), 0x1000, false);
+        let b = Shadow::unbacked(0x20_0000, std::ptr::null_mut(), 0x1000, false);
+        let c = Shadow::unbacked(0x30_0000, std::ptr::null_mut(), 0x1000, false);
+        let key_a = Arc::as_ptr(&a) as usize;
+        let key_b = Arc::as_ptr(&b) as usize;
+        let key_c = Arc::as_ptr(&c) as usize;
+
+        let mut batch = Batch::default();
+        batch.spans = vec![
+            (a.clone(), 0x10_0000, 0x10_1000),
+            (b.clone(), 0x20_0000, 0x20_1000),
+            (c.clone(), 0x30_0000, 0x30_1000),
+        ];
+        batch.spans_at.insert(key_a, 0);
+        batch.spans_at.insert(key_b, 1);
+        batch.spans_at.insert(key_c, 2);
+        batch.ahead.insert(key_a, RefreshRanges::One((0x10_0000, 0x10_1000)));
+        batch.ahead.insert(key_b, RefreshRanges::One((0x20_0000, 0x20_1000)));
+        batch.ahead.insert(key_c, RefreshRanges::One((0x30_0000, 0x30_1000)));
+        batch.last_ahead = (key_b, 0x20_0000, 0x20_1000);
+
+        batch.add(&a, 0x10_0000, 0x100);
+        assert!(batch.refreshes.is_empty(), "hit ahead skips queue");
+        assert_eq!(batch.last_ahead.0, key_a);
+
+        // Writing inside B preserves A in both `ahead` and `last_ahead`.
+        batch.title_written_at(0x20_0100, 64);
+        assert!(batch.ahead.contains_key(&key_a));
+        assert!(!batch.ahead.contains_key(&key_b));
+        assert!(batch.ahead.contains_key(&key_c));
+        assert_eq!(batch.last_ahead, (key_a, 0x10_0000, 0x10_1000));
+
+        // If `last_ahead` cached the overwritten buffer, writing clears it cleanly.
+        batch.ahead.insert(key_b, RefreshRanges::One((0x20_0000, 0x20_1000)));
+        batch.add(&b, 0x20_0000, 0x100);
+        assert_eq!(batch.last_ahead.0, key_b);
+        batch.title_written_at(0x20_0100, 64);
+        assert_eq!(batch.last_ahead, (0, 0, 0));
+
+        // Disjoint refresh on C queued directly (not via ahead) survives write to B.
+        batch.ahead.remove(&key_c);
+        batch.add(&c, 0x30_0000, 0x200);
+        assert_eq!(batch.refreshes.len(), 1);
+        batch.title_written_at(0x20_0200, 64);
+        assert_eq!(batch.refreshes.len(), 1);
+        assert_eq!(batch.index.get(&key_c).copied(), Some(0));
+
+        batch.give_back();
+    }
+
+    #[test]
     fn a_submission_is_cut_between_its_lists() {
         // Lists c and e are in neither half's order: they go with the first.
         let Ok([first, second]) = split(vec!['a', 'b', 'c', 'd', 'e'], vec![1, 3, 0], 1) else {
@@ -9105,7 +9191,15 @@ impl Batch {
         let Some(at) = self.index.remove(&key) else {
             return;
         };
+        self.flush_at(at);
+    }
+
+    /// Removes pending refresh `at` (updating `self.index` after swap_remove)
+    /// and flushes that range synchronously if needed.
+    fn flush_at(&mut self, at: usize) {
         let (shadow, from, to) = self.refreshes.swap_remove(at);
+        let removed_key = std::sync::Arc::as_ptr(&shadow) as usize;
+        self.index.remove(&removed_key);
         // The last entry took its place.
         if let Some(moved) = self.refreshes.get(at) {
             self.index.insert(std::sync::Arc::as_ptr(&moved.0) as usize, at);
@@ -9145,6 +9239,48 @@ impl Batch {
         self.ahead.clear();
         self.last_ahead = (0, 0, 0);
         self.textures.clear();
+    }
+
+    /// Before a known `Step::Copy(dst, _, len)` that writes title memory
+    /// `[dst, dst + len)`: if `[dst, dst + len)` has no aliased multi-VA
+    /// mapping (`inplace::has_aliases_in`), only overlapping pending refreshes
+    /// and overlapping `ahead` entries are flushed/invalidated instead of
+    /// tossing the entire clean `ahead` map across all shadows.
+    fn title_written_at(&mut self, dst: usize, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let end = dst.saturating_add(len);
+        if crate::inplace::has_aliases_in(dst, end) {
+            self.title_written();
+            return;
+        }
+        self.refresh_textures();
+        self.textures.clear();
+        let overlaps = |s: &crate::shadow::Shadow| {
+            let (start, bytes) = s.span();
+            let (sa, se) = (start as usize, start.saturating_add(bytes) as usize);
+            sa < end && se > dst
+        };
+        let mut i = 0;
+        while i < self.refreshes.len() {
+            if overlaps(&self.refreshes[i].0) {
+                self.flush_at(i);
+            } else {
+                i += 1;
+            }
+        }
+        let spans = &self.spans;
+        let spans_at = &self.spans_at;
+        self.ahead.retain(|&key, _| {
+            spans_at
+                .get(&key)
+                .and_then(|&idx| spans.get(idx))
+                .is_some_and(|(s, _, _)| !overlaps(s))
+        });
+        if self.last_ahead.0 != 0 && !self.ahead.contains_key(&self.last_ahead.0) {
+            self.last_ahead = (0, 0, 0);
+        }
     }
 
     /// Before the steps of `runs` ([`refresh_front`]), a new part of the

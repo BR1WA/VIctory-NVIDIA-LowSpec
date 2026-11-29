@@ -107,17 +107,35 @@ pub(crate) struct Shadow {
 /// Per-page copy state for a [`Shadow`], combining page timestamps, the
 /// remaining count of never-copied pages (`unseen`), and the two whole-range
 /// records under one mutex.
+const UNSEEN_CHUNK: usize = 64;
+
 struct CopiedState {
     pages: Vec<u64>,
     unseen: usize,
+    /// Number of zero (`unseen`) pages in each 64-page chunk when `pages.len() > 64`.
+    chunks: Vec<u8>,
     ranged: [(usize, usize, u64); 2],
 }
 
 impl CopiedState {
     fn new(pages: usize) -> Self {
+        let chunks = if pages > UNSEEN_CHUNK {
+            let n = pages.div_ceil(UNSEEN_CHUNK);
+            let mut c = vec![UNSEEN_CHUNK as u8; n];
+            let rem = pages % UNSEEN_CHUNK;
+            if rem != 0
+                && let Some(last) = c.last_mut()
+            {
+                *last = rem as u8;
+            }
+            c
+        } else {
+            Vec::new()
+        };
         Self {
             pages: vec![0; pages],
             unseen: pages,
+            chunks,
             ranged: [(0, 0, 0); 2],
         }
     }
@@ -127,6 +145,14 @@ impl CopiedState {
         if let Some(at) = self.pages.get_mut(index) {
             if *at == 0 && now != 0 {
                 self.unseen = self.unseen.saturating_sub(1);
+                if let Some(c) = self.chunks.get_mut(index / UNSEEN_CHUNK) {
+                    *c = c.saturating_sub(1);
+                }
+            } else if *at != 0 && now == 0 {
+                self.unseen = self.unseen.saturating_add(1);
+                if let Some(c) = self.chunks.get_mut(index / UNSEEN_CHUNK) {
+                    *c = c.saturating_add(1);
+                }
             }
             *at = now;
         }
@@ -138,9 +164,32 @@ impl CopiedState {
             let next = (*at).max(now);
             if *at == 0 && next != 0 {
                 self.unseen = self.unseen.saturating_sub(1);
+                if let Some(c) = self.chunks.get_mut(index / UNSEEN_CHUNK) {
+                    *c = c.saturating_sub(1);
+                }
             }
             *at = next;
         }
+    }
+
+    /// True iff every page in `pages[from..to]` has already been copied (`!= 0`).
+    fn all_seen(&self, from: usize, to: usize) -> bool {
+        if self.unseen == 0 {
+            return true;
+        }
+        let Some(slice) = self.pages.get(from..to) else {
+            return false;
+        };
+        if self.chunks.is_empty() || to - from < UNSEEN_CHUNK * 2 {
+            return slice.iter().all(|&at| at != 0);
+        }
+        let first_chunk = from.div_ceil(UNSEEN_CHUNK);
+        let last_chunk = to / UNSEEN_CHUNK;
+        let mid_start = first_chunk * UNSEEN_CHUNK;
+        let mid_end = last_chunk * UNSEEN_CHUNK;
+        self.pages[from..mid_start].iter().all(|&at| at != 0)
+            && self.chunks[first_chunk..last_chunk].iter().all(|&z| z == 0)
+            && self.pages[mid_end..to].iter().all(|&at| at != 0)
     }
 
     #[inline]
@@ -4323,7 +4372,9 @@ impl Shadow {
         }
         let state = self.copied.read().unwrap_or_else(|e| e.into_inner());
         let ranged = state.ranged_for(from, to);
-        let same = crate::watch::nothing_new_in(j, from, to, start / PAGE, &state.pages, ranged, state.unseen == 0);
+        let base = start / PAGE;
+        let all_seen = state.all_seen(from / PAGE - base, to.div_ceil(PAGE) - base);
+        let same = crate::watch::nothing_new_in(j, from, to, base, &state.pages, ranged, all_seen);
         #[cfg(feature = "diagnostics")]
         if same {
             use crate::copystat::{C, add};
@@ -6365,6 +6416,67 @@ mod release_path_tests {
         }
         assert!(dropped.load(Ordering::Acquire));
         batch.dispatch();
+    }
+
+    #[test]
+    fn copied_state_chunk_summary_matches_exact_slice_across_boundaries() {
+        for pages in [1, 63, 64, 65, 193, 300] {
+            let mut st = CopiedState::new(pages);
+            assert!(!st.all_seen(0, pages));
+            // Populate all except one sentinel page cleanly across chunk edges.
+            for idx in 0..pages {
+                if idx != pages / 2 {
+                    st.set(idx, (idx as u64) + 1);
+                }
+            }
+            for from in [0, 1, 63, 64, 65].into_iter().filter(|&f| f < pages) {
+                for to in [from + 1, 64, 128, pages - 1, pages]
+                    .into_iter()
+                    .filter(|&t| t > from && t <= pages)
+                {
+                    let expected = st.pages[from..to].iter().all(|&at| at != 0);
+                    assert_eq!(st.all_seen(from, to), expected, "pages={pages} {from}..{to}");
+                }
+            }
+            st.max_set(pages / 2, 999);
+            assert!(st.all_seen(0, pages));
+            assert_eq!(st.unseen, 0);
+            st.set(0, 0);
+            assert!(!st.all_seen(0, pages));
+        }
+    }
+
+    #[test]
+    #[ignore = "synthetic CopiedState chunk-summary benchmark"]
+    fn bench_copied_state_174mb_all_seen() {
+        // 174 MiB = 44,544 pages of 4 KiB; keep page 0 unseen so `state.unseen > 0`
+        // forces the range check across `[1..44544)`.
+        const PAGES: usize = (174 << 20) / 4096;
+        let mut st = CopiedState::new(PAGES);
+        for p in 1..PAGES {
+            st.set(p, 1);
+        }
+        const ITERS: usize = 2_000;
+        let t_slice = std::time::Instant::now();
+        let mut ok_slice = true;
+        for _ in 0..ITERS {
+            ok_slice &= st.pages[1..PAGES].iter().all(|&at| at != 0);
+        }
+        let d_slice = t_slice.elapsed();
+
+        let t_chunk = std::time::Instant::now();
+        let mut ok_chunk = true;
+        for _ in 0..ITERS {
+            ok_chunk &= st.all_seen(1, PAGES);
+        }
+        let d_chunk = t_chunk.elapsed();
+        assert!(ok_slice && ok_chunk);
+        eprintln!(
+            "174 MiB CopiedState all_seen ({ITERS} checks): slice scan = {:.2} ms, 64-page chunk summary = {:.2} ms",
+            d_slice.as_secs_f64() * 1000.0,
+            d_chunk.as_secs_f64() * 1000.0
+        );
+        assert!(d_chunk < d_slice);
     }
 
     /// Reproduces 240 MiB/frame pressured snapshot churn (`retain_small_snapshots` 32 MiB)

@@ -51,10 +51,27 @@ Checked `Dipuuu111/VIctory-NVIDIA-Lite` (`14dc9b0`), `trustno1-coder/VIctory-NVI
 
 ---
 
+## Entry 3 — Step 4 Completed: TextureQueue Indexed Frontier, Clean Refresh Pruning & CopiedState Summary (2026-11-29)
+
+- **TextureQueue Indexed Frontier (`crates/victory-gpu/src/descriptor/host.rs`)**:
+  - Replaced full `BTreeMap<u32, Waiting>` scan + full `Due` copy+sort under the queue `Mutex` with incremental `active_frame` frontier (`due_again`, `due_fresh`, `due_written`, `future`, `kind_counts`), taking top `max` via `BTreeSet` double-ended iterators in `O(max + woken log N)`.
+  - Verified bit-for-bit parity against O(N) brute-force reference (`ref_due_and_census`) across an 8,000-op randomized differential oracle (`texture_queue_differential_oracle_matches_reference_across_operations`) covering frame jumps, rewinds, `later`/`partly`/`recheck`/`hold`/`retry_growth`/`room`/`done`/`remove`, and `QueueMarks`.
+  - 40,000-slot benchmark (`bench_texture_queue_40k_selection`, 200 passes, `max = 300`): **old full scan `3750.34 ms` (`18,751.7 us/pass`) -> indexed frontier `13.17 ms` (`65.8 us/pass`)** (**285x faster**).
+- **Alias-Aware Selective Copy Invalidation & Relay Index (`crates/victory-gpu/src/inplace.rs`, `host.rs`)**:
+  - Added lock-free `PAGES_TWICE` fast check + `inplace::has_aliases_in(start, end)`.
+  - Added `Batch::title_written_at(dst, len)` so non-aliased `Step::Copy` steps only flush/invalidate shadows whose `[start, start+len)` spans overlap `[dst, dst+len)` instead of discarding `self.ahead` across all untouched shadows 12 times/frame.
+  - Folded sibling `relay_pc_writes` O(1)-indexed shadow grouping (`1ce4f08d`).
+- **64-Page `CopiedState` Zero Summary (`crates/victory-gpu/src/shadow.rs`)**:
+  - Added per-64-page zero counters (`chunks: Vec<u8>`) + `all_seen` range helper used by `Shadow::nothing_new_in`.
+  - 174 MiB `all_seen` benchmark (`bench_copied_state_174mb_all_seen`, 2,000 checks): **slice scan `224.47 ms` -> chunk summary `3.95 ms`** (**56.8x faster**).
+- Full `victory-gpu` test suite: **447 passed, 0 failed, 38 ignored**.
+
+---
+
 ## Dynamic Prioritized Backlog
 1. **[Done]** Priority 5: Off-critical-path dead snapshot release (`6853 us -> 5 us` synthetic wake path).
-2. **[Next]** Fold sibling `relay_pc_writes` O(1) index (`1ce4f08d`) + `BIG_BUFFERS` stale-index bugfix (`75c463d0`).
-3. **[In Progress — Step 4]** Priority 6: `TextureQueue` O(1)/indexed due selection & incremental census + coalesced clean `Batch::flush` check (`4853/5786` hits).
-4. **[Step 5]** Priority 1: Selective VRAM placement for hot reused read-only / immutable buffer versions + expanded RTX 3070 placement benchmarks.
+2. **[Done]** Sibling `relay_pc_writes` O(1) index (`1ce4f08d`).
+3. **[Done]** Priority 6: `TextureQueue` 285x speedup + `CopiedState` 56.8x speedup + alias-aware `Batch::title_written_at`.
+4. **[In Progress — Step 5]** Priority 1: Selective VRAM placement for hot reused read-only / immutable buffer versions + expanded RTX 3070 placement benchmarks (plus `BIG_BUFFERS` / lookup audit).
 5. **[Step 6]** Priority 2: Narrowing over-wide `s.left(a)` ranges at verified producers + offset-slab snapshot preimages (`before` slabs) + `efe9013e` / `2419fb13` upload/watch audit.
 6. **[Step 7]** Priorities 3 & 4 + Priority 7 + Upstream ports (`VICTORY_AMBIENT_LEAN`, indirect bounds, `card_steps` / bounded relay ring) + Timeline/Replay + Locked release & diag builds.

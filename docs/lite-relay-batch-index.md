@@ -1,0 +1,5 @@
+# Index overlapping relay batches by shadow identity
+
+Relay landing builds a list of ranges to compare for each CPU-visible shadow. The previous loop searched the accumulated list for every declaration in every landed flight. A temporary map now associates each live shadow address with its position in the output. The output retains first-appearance order and preserves each declaration's range order. Distinct shadows covering the same title addresses remain distinct. Shadows stored on the card continue through their own copy-back path.
+
+The regression covers overlapping ranges, repeated declarations, distinct aliased shadows and the card filter. The serial GPU suite passed 437 tests with 35 ignored. The release build passed. In a CPU harness with four flights and 330 unique shadows, median batch bookkeeping fell from 146.25 to 50.62 µs with identical groups. At eight shadows the result was 1.47 to 1.29 µs, and at 1,024 it was 1,053.42 to 191.39 µs. The harness measures dispatch to the existing per-shadow range processing. It excludes the range comparison, data copies, GPU work and gameplay.

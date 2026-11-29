@@ -3118,7 +3118,30 @@ fn flagged_pieces(flags: &[(usize, u32, bool)]) -> Vec<(usize, u32)> {
 
 #[cfg(test)]
 mod relay_tests {
-    use super::{flagged_pieces, landable};
+    use super::{flagged_pieces, landable, relay_pc_writes};
+
+    #[test]
+    fn relay_groups_by_shadow_identity_before_joining_any_ranges() {
+        use crate::shadow::Shadow;
+        use std::sync::Arc;
+
+        let shadow = |card| Shadow::unbacked(0x10000, std::ptr::null_mut(), 0x1000, card);
+        let a = shadow(false);
+        let b = shadow(false);
+        let card = shadow(true);
+        let declarations = [
+            (b.clone(), vec![(0x10040, 0x10080)]),
+            (card.clone(), vec![(0x10000, 0x10020)]),
+            (a.clone(), vec![(0x10040, 0x10080)]),
+            (b.clone(), vec![(0x10060, 0x10090), (0x10040, 0x10080)]),
+        ];
+        let grouped = relay_pc_writes(declarations.iter());
+        assert_eq!(grouped.len(), 2);
+        assert!(Arc::ptr_eq(&grouped[0].0, &b));
+        assert!(Arc::ptr_eq(&grouped[1].0, &a));
+        assert_eq!(grouped[0].1, [(0x10040, 0x10080), (0x10060, 0x10090), (0x10040, 0x10080)]);
+        assert_eq!(grouped[1].1, [(0x10040, 0x10080)]);
+    }
 
     /// Two flights and what follows each: nothing of the second lands
     /// before the card has run it, and nothing behind a flight lands
@@ -4101,6 +4124,21 @@ fn relay_worker() {
             }
         }
     }
+}
+
+/// Groups CPU-visible shadows in their first declaration order. Aliasing
+/// shadows with the same title address can hold different baselines.
+fn relay_pc_writes<'a>(declared: impl Iterator<Item = &'a Declared>) -> Vec<Declared> {
+    let mut back: Vec<Declared> = Vec::new();
+    let mut positions: ByCopy<usize> = ByCopy::default();
+    for (shadow, ranges) in declared.filter(|(shadow, _)| !shadow.carded()) {
+        let index = *positions.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert_with(|| {
+            back.push((shadow.clone(), Vec::new()));
+            back.len() - 1
+        });
+        back[index].1.extend_from_slice(ranges);
+    }
+    back
 }
 
 /// [`relay`]: what shaders wrote to the declared ranges `back` of copies
@@ -5518,15 +5556,7 @@ impl Host {
                 }
                 let plans: Vec<(&CardPlan, u64)> = flights.iter().filter_map(|f| Some((f.card.as_ref()?, f.fence))).collect();
                 // (Each byte once: the ranges are joined.)
-                let mut back: Vec<Declared> = Vec::new();
-                for flight in &flights {
-                    for (shadow, ranges) in flight.back.iter().filter(|(shadow, _)| !shadow.carded()) {
-                        match back.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow)) {
-                            Some((_, all)) => all.extend_from_slice(ranges),
-                            None => back.push((shadow.clone(), ranges.clone())),
-                        }
-                    }
-                }
+                let back = relay_pc_writes(flights.iter().flat_map(|flight| &flight.back));
                 let mut hand_back = relay_hand_back(&back);
                 stage.next("landing: copies in the card's memory");
                 self.relay_card_back(&plans, fetch, &mut || {

@@ -676,6 +676,7 @@ mod tests {
     /// Title memory of our own (write-watched, or a view of a section, which
     /// is guarded), and the card copy of the title buffer it is.
     fn title(resource: usize, view: bool) -> (&'static mut [u8], usize, std::sync::Arc<Shadow>) {
+        assert!(super::super::relay_copy(), "set VICTORY_RELAY_COPY=1");
         let all = title_of(resource, view, LEN);
         assert!(all.2.carded(), "the copy is in the card's memory");
         all
@@ -699,7 +700,7 @@ mod tests {
         assert!(!base.is_null());
         crate::shadow::register(resource, base as u64, len as u64);
         let shadow = crate::shadow::find(base as u64, 64).expect("a copy");
-        assert!(super::super::relay_exact() && super::super::relay_copy(), "set VICTORY_RELAY=2 VICTORY_RELAY_COPY=1");
+        assert!(super::super::relay_exact(), "set VICTORY_RELAY=2");
         // SAFETY: `len` bytes just committed.
         (unsafe { std::slice::from_raw_parts_mut(base, len) }, base as usize, shadow)
     }
@@ -745,6 +746,39 @@ mod tests {
         run(host, |list| unsafe { list.CopyBufferRegion(&held, 0, &shadow.buffer, 0, LEN as u64) }).unwrap();
         // SAFETY: the mapping; the copy has run.
         unsafe { std::slice::from_raw_parts(data, LEN) }.to_vec()
+    }
+
+    #[test]
+    #[ignore = "needs a dedicated process with relay, local buffers and VICTORY_BAKE_UPLOAD_FLIGHT=1"]
+    fn bake_upload_waits_until_an_older_card_write_is_published() {
+        assert!(super::super::relay_exact() && super::super::late() && crate::switch::on("VICTORY_BAKE_UPLOAD_FLIGHT"));
+        let host = host().expect("hardware D3D12 adapter");
+        let (title, start, shadow) = title_of(0x3191, false, LEN);
+        assert!(shadow.carded());
+        let producer = host.new_list().unwrap();
+        shadow.refresh(&producer, start as u64, LEN as u64);
+        shadow.gpu_writes(&producer, start as u64, LEN as u64);
+        let changed: Vec<u8> = (0..2 * (1 << 16)).map(|i| ((i / 253) ^ i) as u8).collect();
+        write(host, &producer, &shadow, 0, &changed);
+        producer.close();
+        assert_ne!(host.execute_own(&producer), 0);
+
+        let bake = host.new_list().unwrap();
+        let (from, source) = host.upload_buffer(4096).unwrap();
+        let (to, dest) = host.shared_buffer(4096).unwrap();
+        // SAFETY: dedicated buffers remain live through the bake flight.
+        unsafe {
+            source.write(0x5a);
+            bake.list.CopyBufferRegion(&to, 0, &from, 0, 1);
+        }
+        bake.close();
+        let sent = super::super::LATE_STATS[0].load(Ordering::Relaxed);
+        host.execute_bake_uploads(&bake);
+        assert_eq!(super::super::LATE_STATS[0].load(Ordering::Relaxed), sent + 1);
+        // SAFETY: the bake flight has landed and completed the copy.
+        assert_eq!(unsafe { dest.read() }, 0x5a);
+        assert_eq!(&title[..changed.len()], &changed);
+        assert_eq!(title[changed.len()], 0);
     }
 
     /// (e) of the list in `Host::relay_card_back`'s fetch: a flight's result

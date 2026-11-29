@@ -135,7 +135,7 @@ struct RoState {
 /// their own backing generation through submission and retirement.
 pub(crate) fn card_ro_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    cfg!(test) && *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_RO").is_some_and(|v| v == "1"))
+    cfg!(test) && *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_RO").is_none_or(|v| v != "0"))
 }
 
 fn card_ro_limit() -> u64 {

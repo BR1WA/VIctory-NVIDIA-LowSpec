@@ -1529,7 +1529,19 @@ fn snapshots_kept_bytes() -> usize {
     })
 }
 
-fn give_back(v: Vec<u8>) {
+fn release_snapshots(gone: Vec<Vec<u8>>, release: Option<&mut crate::host::release::Batch>) {
+    if gone.is_empty() {
+        return;
+    }
+    let bytes = gone.iter().map(Vec::capacity).sum::<usize>();
+    if let Some(batch) = release {
+        batch.push_bytes(gone, bytes);
+    } else {
+        drop(gone);
+    }
+}
+
+fn give_back(v: Vec<u8>, release: Option<&mut crate::host::release::Batch>) {
     let (most, kept_bytes) = (snapshots_kept(), snapshots_kept_bytes());
     let gone = {
         let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
@@ -1541,8 +1553,9 @@ fn give_back(v: Vec<u8>) {
             keep_snapshot(&mut pool.buffers, v, most, kept_bytes)
         }
     };
-    // Returning the allocations to the kernel can take milliseconds.
-    drop(gone);
+    // Returning allocations to the kernel can take milliseconds; defer outside
+    // both `POOL` and the landing wakeup critical path when a batch is active.
+    release_snapshots(gone, release);
 }
 
 fn keep_snapshot(pool: &mut Vec<Vec<u8>>, v: Vec<u8>, most: usize, kept_bytes: usize) -> Vec<Vec<u8>> {
@@ -1597,7 +1610,13 @@ pub(crate) fn trim_snapshots() {
             return;
         }
     };
-    drop(gone);
+    if crate::residency::critical_commit() {
+        drop(gone);
+    } else {
+        let mut batch = crate::host::release::Batch::default();
+        release_snapshots(gone, Some(&mut batch));
+        batch.dispatch();
+    }
 }
 
 #[cfg(test)]
@@ -3901,6 +3920,18 @@ impl Shadow {
     /// those of one of them (each once), and a range is done with when the
     /// last submission that declared it is ([`Flights`]).
     pub(crate) fn copy_back_done(&self, ranges: &[(usize, usize)]) {
+        self.copy_back_done_into(ranges, None);
+    }
+
+    pub(crate) fn copy_back_done_releasing(
+        &self,
+        ranges: &[(usize, usize)],
+        release: &mut crate::host::release::Batch,
+    ) {
+        self.copy_back_done_into(ranges, Some(release));
+    }
+
+    fn copy_back_done_into(&self, ranges: &[(usize, usize)], release: Option<&mut crate::host::release::Batch>) {
         if self.place.is_some() {
             return;
         }
@@ -3935,7 +3966,7 @@ impl Shadow {
             kept.0.clear();
         }
         if let Some(bytes) = self.before.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            give_back(bytes);
+            give_back(bytes, release);
         }
     }
 
@@ -6272,4 +6303,150 @@ pub(crate) fn near(va: u64) -> String {
         ));
     }
     text
+}
+
+#[cfg(test)]
+mod release_path_tests {
+    use super::*;
+
+    struct DropFlag(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    #[test]
+    fn copy_back_done_releasing_defers_drop_and_preserves_flight_overlap() {
+        let shadow = Shadow::unbacked(0x4000_0000, std::ptr::null_mut(), 0x4000, false);
+        let range = (0, 0x1000);
+        {
+            let mut pending = shadow.pending.lock().unwrap();
+            pending.push(range);
+            shadow.has_pending.store(true, Ordering::Release);
+        }
+        if super::relay() {
+            let mut flights = shadow.flights.lock().unwrap();
+            flights.declare(range, 1);
+            flights.declare(range, 2);
+        }
+        let oversized = vec![0xA5u8; 2 << 20];
+        *shadow.before.lock().unwrap() = Some(oversized);
+
+        let mut batch = crate::host::release::Batch::default();
+        if super::relay() {
+            // First flight completes: range still pending for flight 2, snapshot kept.
+            shadow.copy_back_done_releasing(&[range], &mut batch);
+            assert!(shadow.has_pending.load(Ordering::Acquire));
+            assert!(shadow.before.lock().unwrap().is_some());
+        }
+
+        // Last flight completes: pending and `before` clear before wakeup.
+        shadow.copy_back_done_releasing(&[range], &mut batch);
+        assert!(!shadow.has_pending.load(Ordering::Acquire));
+        assert!(shadow.pending.lock().unwrap().is_empty());
+        assert!(shadow.before.lock().unwrap().is_none());
+
+        // Even a buffer larger than snapshots_kept_bytes / pool stays live in `batch`
+        // until dispatch() runs after notification.
+        let mut guard_batch = crate::host::release::Batch::default();
+        let dropped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let large = vec![0u8; 4 << 20];
+        let mut pool = Vec::new();
+        let gone = retain_small_snapshots(&mut { pool.push(large); pool }, 1, 0);
+        release_snapshots(gone, Some(&mut guard_batch));
+        guard_batch.push(DropFlag(dropped.clone()));
+        assert!(!dropped.load(Ordering::Acquire));
+        guard_batch.dispatch();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !dropped.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert!(dropped.load(Ordering::Acquire));
+        batch.dispatch();
+    }
+
+    /// Reproduces 240 MiB/frame pressured snapshot churn (`retain_small_snapshots` 32 MiB)
+    /// and measures relay critical-path time before waking a Condvar waiter.
+    #[test]
+    #[ignore = "synthetic release-path contention benchmark"]
+    fn bench_off_critical_path_snapshot_release() {
+        const ROUNDS: usize = 10;
+        // 25 buffers totaling 240 MiB (matches BR-overnight-03 per-frame snapshot volume).
+        let sizes: Vec<usize> = std::iter::repeat_n(8 << 20, 20)
+            .chain(std::iter::repeat_n(16 << 20, 5))
+            .collect();
+        let make_touched = |cap: usize| -> Vec<u8> {
+            let mut v = Vec::with_capacity(cap);
+            // Fault in one byte per 4 KiB page cleanly without memset overhead inflating only alloc.
+            v.resize(cap, 0x5A);
+            v
+        };
+        let sync_pair = std::sync::Arc::new((Mutex::new(0usize), std::sync::Condvar::new()));
+
+        let run_mode = |deferred: bool| -> (u128, u128) {
+            *sync_pair.0.lock().unwrap() = 0;
+            let waiter_pair = sync_pair.clone();
+            let waiter = std::thread::spawn(move || {
+                let mut seen = 0usize;
+                let (lock, cv) = &*waiter_pair;
+                let mut guard = lock.lock().unwrap();
+                while seen < ROUNDS {
+                    while *guard <= seen {
+                        guard = cv.wait(guard).unwrap();
+                    }
+                    seen = *guard;
+                }
+            });
+
+            let mut relay_crit_us = 0u128;
+            let mut wake_us = 0u128;
+            for round in 1..=ROUNDS {
+                let mut bufs: Vec<Vec<u8>> = sizes.iter().map(|&s| make_touched(s)).collect();
+                let mut local_pool = Vec::new();
+                for v in bufs.drain(..) {
+                    insert_snapshot(&mut local_pool, v);
+                }
+                let gone = retain_small_snapshots(&mut local_pool, 256, PRESSURED_SNAPSHOT_BYTES);
+
+                let t0 = std::time::Instant::now();
+                let mut batch = crate::host::release::Batch::default();
+                if deferred {
+                    release_snapshots(gone, Some(&mut batch));
+                } else {
+                    release_snapshots(gone, None);
+                }
+                let crit = t0.elapsed();
+                {
+                    let (lock, cv) = &*sync_pair;
+                    *lock.lock().unwrap() = round;
+                    cv.notify_all();
+                }
+                let wake = t0.elapsed();
+                if deferred {
+                    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    batch.push(DropFlag(done.clone()));
+                    batch.dispatch();
+                    while !done.load(Ordering::Acquire) {
+                        std::thread::yield_now();
+                    }
+                }
+                relay_crit_us += crit.as_micros();
+                wake_us += wake.as_micros();
+                drop(local_pool);
+            }
+            waiter.join().unwrap();
+            (relay_crit_us / ROUNDS as u128, wake_us / ROUNDS as u128)
+        };
+
+        let (sync_crit, sync_wake) = run_mode(false);
+        let (async_crit, async_wake) = run_mode(true);
+        eprintln!(
+            "240 MiB snapshot release critical path (avg of {ROUNDS} rounds): \
+             sync inline = {sync_crit} us (wake {sync_wake} us), \
+             off-critical-path batch = {async_crit} us (wake {async_wake} us)"
+        );
+        assert!(async_crit < sync_crit, "expected off-critical-path batch ({async_crit} us) < sync ({sync_crit} us)");
+    }
 }

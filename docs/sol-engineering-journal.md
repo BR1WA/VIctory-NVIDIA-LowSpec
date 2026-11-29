@@ -1,0 +1,60 @@
+# SOL Engineering Journal — VIctory-NVIDIA-LowSpec (8 GB RTX 3070 / 16 GB RAM)
+
+Base: `1cea0cf4` (immutable overnight Lite integration candidate `target/lite-overnight-integration`, parent `71ea82bf`).
+Work branch / worktree: `sol/core-impl` at `target/sol-work` (shared Cargo target dir `target/sol-build` due to ~8.38 GiB free on `C:`).
+Hardware target: AMD Ryzen 7 5800H + NVIDIA GeForce RTX 3070 Laptop GPU (8 GB VRAM, DXGI local budget ~7,250 MiB) + 16 GB RAM.
+
+---
+
+## Entry 1 — Baseline Verification & Upstream Research (2026-11-29)
+
+### Baseline Offline & Hardware State (`1cea0cf4`)
+- Verified `BR-overnight-03` reduction (`node benchmarks/architecture-2026-11-29/reduce.cjs`):
+  - A: `4.764` native FPS (p50 `210.02 ms`, GPU active `151.70 ms`, fill wait `78.3 ms` / 4 fills, snapshots `52.6 ms` / `235.3 MiB`, range retire `17.68 ms`).
+  - B: `4.387` native FPS (p50 `229.08 ms`, GPU active `168.31 ms`, fill wait `93.0 ms` / 4 fills, snapshots `54.0 ms` / `240.3 MiB`, range retire `18.06 ms`, `4,990` draws).
+  - C: `4.537` native FPS (p50 `218.27 ms`, GPU active `161.32 ms`, fill wait `86.8 ms` / 4 fills, snapshots `52.1 ms` / `240.4 MiB`, range retire `18.32 ms`, `4,153` draws).
+  - Low-draw tail: `30.000` FPS (`18.54 ms` GPU active).
+- Verified `victory-gpu` unit suite on `sol/core-impl` (`target/sol-work`):
+  - `cargo test --offline --locked -p victory-gpu --lib`: **440 passed, 0 failed, 35 ignored** (`16.52 s`).
+  - `cargo test --offline --locked -p victory-gpu --lib --features diagnostics replay`: **24 passed, 0 failed** (`0.05 s`).
+  - Explicit RTX 3070 GPU test `a_result_caught_in_between_is_put_right` (`VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 VICTORY_FETCH_CHECK=1 VICTORY_CARD_BUFFERS_MIN_MB=1 VICTORY_CARD_NAME=NVIDIA`): **PASSED** (`0/12 wrong`, `0/12 undone`, `24 checked`, `12 suspect`, `12 put right`, `2.54 s`).
+  - `host::card_steps`: **9 passed, 0 failed, 1 ignored** (`0.12 s`).
+
+### Log Audit Findings (`BR-overnight-03/victory.log`)
+1. `default_card_limits_mb(7250)` configures `card_buffers_min_kb=16384` (16 MiB) and `card_buffers_max_mb=1305`. Only 8 `host copy is in the card` lines occurred (466 MiB total at 19:16:46; ~1,313 MiB local VRAM headroom left unused under the 90% line), and 0 buffers were refused.
+2. Meanwhile, `247.1 MiB` of CPU-compared ranges came from `394` buffers, of which **215.3 MiB (87%)** sat in **1..16 MiB buffers** invisible to `card_buffers` due to the `16 MiB` floor.
+3. Process entered `residency::pressured()` at 19:07:42 (`physical_free_mib=2875`) and stayed pressured, pinning `give_back` to `PRESSURED_SNAPSHOT_BYTES = 32 MiB` while frames snapshotted ~240 MiB — causing ~200 MiB/frame of synchronous `VirtualAlloc`/`VirtualFree` (`drop(gone)`) inside `Shadow::copy_back_done` on `relay_worker` before `LINE_LANDED.notify_all()` (~18 ms/frame critical-path delay).
+4. Notice `1cea0cf4` already contains `3e447ab4` (`RwLock` on `Shadow::copied`), `0c717091` (`host/release.rs`, `host/refresh_ranges.rs`), and `6bb384e4`.
+
+### Live Upstream Inspection (`2026-11-29`)
+Checked `Dipuuu111/VIctory-NVIDIA-Lite` (`14dc9b0`), `trustno1-coder/VIctory-NVIDIA` (`cec481f`), and `101Leafy/victory-leafy` (`4a7cf6c`), all GPL-3.0:
+- `101Leafy` `75c463d0`: **Correctness bugfix** in `shadow::holding` / `register` — re-registering a buffer `<= 1 MiB` leaves `BIG_BUFFERS`, and `BIG_BUFFERS` hits check `map.get(k).end >= end`. (Must adopt before modifying `shadow` placement!)
+- `wtry-gta` / `trustno1 #1925` via `Leafy` `2419fb13` & `efe9013e`: `execute_sync_internal` uses `execute_own` + `relay_wait` (no full `submit` settle lock!) and `ask_once_all` parallelizes write-watch queries.
+- `CLHelper` / `Lite` PR #6 `f6e5f7d4` (`VICTORY_AMBIENT_LEAN`): wave-32 gather (`gather_wide`), 256-thread tree mean (`mean_wide`), and redundant same-list gather elision; includes byte-exact RTX compute shader bench.
+- `CLHelper` / `Lite` PR #7 `614607de` (`VICTORY_SECTION_MB`): splits huge sections into bounded `n MiB` sections to reduce Windows large-page section-lock stalls on map/unmap.
+- `trustno1` `05d1c564` / `4ffb47bb` / `d7c2d8a7` / `b214e008` / `263815fd`: foliage wave64 fallback, depth twins upfront, next-fit descriptor scan, 393,216 dynamic slots, `card_steps` `reads` mut fix.
+- `Dipuuu111` `503f6a0e` / `008a1712` / `79777405`: WDDM `NON_LOCAL` budget tracking and working-set trimming (note `Dipuuu111`'s `79808751` warns aggressive 250ms trimming trades 1–2 FPS jitter once `NON_LOCAL > 78%` — reducing L0 footprint via Priorities 1 & 2 avoids crossing 78%).
+
+---
+
+## Entry 2 — Priority 5 Completed: Off-Critical-Path Dead Snapshot Release (2026-11-29)
+
+- Root cause confirmed: `Shadow::copy_back_done` called `give_back(bytes)` -> `drop(gone)` synchronously inside `Host::relay_land` **before** `LINE_LANDED.notify_all()`, while `trim_snapshots()` called `drop(gone)` on the submitting thread during 1 Hz `sweep()`. Under host physical RAM pressure (`PRESSURED_SNAPSHOT_BYTES = 32 MiB`), retiring ~200+ MiB/frame stalled wakeups (~18 ms/frame in `BR-overnight-03`).
+- Fix implemented (`crates/victory-gpu/src/host/release.rs`, `shadow.rs`, `host.rs`):
+  - Added `Batch::push_bytes` and byte-tracked worker backlog (`QUEUED_BYTES`, soft caps 768 / 384 / 256 MiB normal / limited-RAM / pressured, 0 on `critical_commit()`, idle-worker handoff when `prev == 0`, `QUEUED_BATCHES = 8`). Fixed potential atomic underflow by guarding `cap == 0` separately from queued reserve accounting.
+  - Refactored `Shadow::copy_back_done_releasing`, `give_back`, and `trim_snapshots` via shared `release_snapshots` helper so freed `gone: Vec<Vec<u8>>` buffers are deferred into `release::Batch` and dispatched **after** `LINE_LANDED.notify_all()`. `pending`, `flights`, `has_pending`, and `before` locks still retire synchronously prior to `LINE_LANDED`.
+- Verification & synthetic contention benchmark (`target/sol-work`):
+  - Unit tests (`cargo test --offline --locked -p victory-gpu --lib release`): **6 passed, 0 failed**.
+  - Synthetic 240 MiB/frame `retain_small_snapshots` + `Condvar` wakeup benchmark (`bench_off_critical_path_snapshot_release`, avg over 10 rounds):
+    - Sync inline: `6853 us` critical path (`6869 us` wake).
+    - Off-critical-path batch: `5 us` critical path (`14 us` wake).
+
+---
+
+## Dynamic Prioritized Backlog
+1. **[Done]** Priority 5: Off-critical-path dead snapshot release (`6853 us -> 5 us` synthetic wake path).
+2. **[Next]** Fold sibling `relay_pc_writes` O(1) index (`1ce4f08d`) + `BIG_BUFFERS` stale-index bugfix (`75c463d0`).
+3. **[In Progress — Step 4]** Priority 6: `TextureQueue` O(1)/indexed due selection & incremental census + coalesced clean `Batch::flush` check (`4853/5786` hits).
+4. **[Step 5]** Priority 1: Selective VRAM placement for hot reused read-only / immutable buffer versions + expanded RTX 3070 placement benchmarks.
+5. **[Step 6]** Priority 2: Narrowing over-wide `s.left(a)` ranges at verified producers + offset-slab snapshot preimages (`before` slabs) + `efe9013e` / `2419fb13` upload/watch audit.
+6. **[Step 7]** Priorities 3 & 4 + Priority 7 + Upstream ports (`VICTORY_AMBIENT_LEAN`, indirect bounds, `card_steps` / bounded relay ring) + Timeline/Replay + Locked release & diag builds.

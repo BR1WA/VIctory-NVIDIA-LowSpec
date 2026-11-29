@@ -5622,6 +5622,7 @@ impl Host {
     /// is complete before the title is told anything.
     fn relay_land(&self, items: Vec<Late>, fetch: &mut Option<RelayFetch>) {
         let landing = std::time::Instant::now();
+        let mut release = release::Batch::default();
         let mut stage = crate::timeline::span("landing: what is to be looked through");
         {
             let flights: Vec<&Flight> = items
@@ -5670,7 +5671,7 @@ impl Host {
                 // in the air declared too stays closed to refreshes.
                 for flight in &flights {
                     for (shadow, ranges) in &flight.back {
-                        shadow.copy_back_done(ranges);
+                        shadow.copy_back_done_releasing(ranges, &mut release);
                     }
                 }
                 crate::land::spent(crate::land::stat::DONE, finishing);
@@ -5683,7 +5684,6 @@ impl Host {
         stage.next("landing: read-backs, telling the title");
         let mut last = 0;
         let mut landed = Vec::new();
-        let mut release = release::Batch::default();
         let mut telling = std::time::Instant::now();
         for item in items {
             telling = match item {
